@@ -262,6 +262,112 @@ func TestEndpointConfigAcceptsLowercaseOutcheck(t *testing.T) {
 	}
 }
 
+func TestAPIConfigFieldNamesAreCaseSensitive(t *testing.T) {
+	t.Setenv("NYAN_TEST_EMPTY_CASE_CHECK", "")
+	for _, input := range []string{
+		`{"Type":"public","Script":"wrong.js","HTML":"wrong.html","Path":"wrong","ParamCheck":"wrong.js","OutCheck":"wrong.js","ConnectURL":"ws://wrong","Push":"wrong","Trigger":{"type":"cron","value":"* * * * *"}}`,
+		`{"PARAMCHECK":"${NYAN_TEST_EMPTY_CASE_CHECK}","OUTCHECK":null,"CHECK":42,"SCRIPT":{}}`,
+	} {
+		var cfg EndpointConfig
+		if err := json.Unmarshal([]byte(input), &cfg); err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Type != "" || cfg.Script != "" || cfg.HTML != "" || cfg.Path != "" || cfg.ParamCheck != "" || cfg.OutCheck != "" || cfg.ConnectURL != "" || cfg.Push != "" || cfg.Trigger != (TriggerConfig{}) {
+			t.Fatalf("unknown casing became an API setting: %+v", cfg)
+		}
+	}
+	// Different casing must neither override an exact key nor act as an alias,
+	// regardless of the order of the JSON members.
+	for _, input := range []string{
+		`{"script":"good.js","Script":"wrong.js","paramCheck":"guard.js","ParamCheck":"wrong.js","outCheck":"out.js","OutCheck":"wrong.js"}`,
+		`{"Script":"wrong.js","script":"good.js","ParamCheck":"wrong.js","paramCheck":"guard.js","OutCheck":"wrong.js","outCheck":"out.js"}`,
+		`{"script":"good.js","paramcheck":"guard.js","PARAMCHECK":"wrong.js","outcheck":"out.js","OUTCHECK":"wrong.js"}`,
+		`{"script":"good.js","check":"guard.js","CHECK":"wrong.js","outcheck":"out.js"}`,
+	} {
+		var cfg EndpointConfig
+		if err := json.Unmarshal([]byte(input), &cfg); err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Script != "good.js" || cfg.ParamCheck != "guard.js" || cfg.OutCheck != "out.js" {
+			t.Fatalf("exact fields or aliases changed: %+v", cfg)
+		}
+	}
+	var cfg EndpointConfig
+	if err := json.Unmarshal([]byte(`{"trigger":{"type":"cron","Type":"wrong","value":"* * * * *","Value":"wrong"},"rateLimit":{"requests":3,"Requests":99,"window":"1s","Window":"wrong"},"annotations":{"Title":"upper","title":"lower"}}`), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Trigger != (TriggerConfig{Type: "cron", Value: "* * * * *"}) || cfg.RateLimit == nil || *cfg.RateLimit != (MCPRateLimit{Requests: 3, Window: "1s"}) {
+		t.Fatalf("nested configuration accepted wrong casing: %+v", cfg)
+	}
+	if cfg.Annotations["Title"] != "upper" || cfg.Annotations["title"] != "lower" {
+		t.Fatalf("application map keys changed: %+v", cfg.Annotations)
+	}
+}
+
+func TestAPIConfigCaseSensitiveGraphAndRoutes(t *testing.T) {
+	dir := t.TempDir()
+	root := filepath.Join(dir, "api.json")
+	writeTestFile(t, filepath.Join(dir, "upper.js"), `"upper";`)
+	writeTestFile(t, filepath.Join(dir, "lower.js"), `"lower";`)
+	writeTestFile(t, filepath.Join(dir, "guard.js"), `({success:false,status:403,result:"blocked"});`)
+	writeTestFile(t, filepath.Join(dir, "child.json"), `{
+		"Item":{"script":"upper.js","paramCheck":"guard.js","ParamCheck":"missing.js"},
+		"item":{"script":"lower.js","ParamCheck":"missing.js"}
+	}`)
+	writeTestFile(t, root, `{
+		"mount":{"type":"include","path":"child.json"},
+		"plain":{"Type":"include","script":"upper.js","path":"missing.json"}
+	}`)
+	loaded, err := readAPIConfigGraph(root, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(loaded.Snapshot.Config) != 3 || loaded.Snapshot.Config["plain"].Type != "" {
+		t.Fatalf("wrong include dispatch: %+v", loaded.Snapshot.Config)
+	}
+	router := newRequestRegressionRouter(t, loaded.Snapshot.Config)
+	router.GET("/", func(c *gin.Context) {
+		if !handleAPIRequestOrWebSocket(c, c.Query("api")) {
+			c.Status(http.StatusNotFound)
+		}
+	})
+	for _, tc := range []struct {
+		path   string
+		status int
+		body   string
+	}{
+		{"/mount/Item", 403, "blocked"},
+		{"/mount/item", 200, "lower"},
+		{"/mount/ITEM", 404, ""},
+		{"/Mount/item", 404, ""},
+		{"/?api=mount/Item", 403, "blocked"},
+		{"/?api=mount/item", 200, "lower"},
+		{"/?api=mount/ITEM", 404, ""},
+		{"/plain", 200, "upper"},
+	} {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		if rec.Code != tc.status || !strings.Contains(rec.Body.String(), tc.body) {
+			t.Fatalf("%s: status=%d body=%q", tc.path, rec.Code, rec.Body.String())
+		}
+	}
+	for _, name := range []string{"mount/Item", "mount/item", "mount/ITEM"} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/nyan-rpc", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"`+name+`","params":{}}`))
+		req.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(rec, req)
+		want := "lower"
+		if name == "mount/Item" {
+			want = "blocked"
+		} else if name == "mount/ITEM" {
+			want = "Method not found"
+		}
+		if rec.Code != 200 || !strings.Contains(rec.Body.String(), want) {
+			t.Fatalf("RPC %s: status=%d body=%q", name, rec.Code, rec.Body.String())
+		}
+	}
+}
+
 func TestResolveServiceFilePathsDefaultsToExecDir(t *testing.T) {
 	t.Setenv("NYAN_API_PATH", "")
 	t.Setenv("NYAN_CONFIG_PATH", "")
@@ -7869,6 +7975,299 @@ func TestMCPReferencedInputSchemaAcrossTransports(t *testing.T) {
 	}
 }
 
+func TestJSONDepthConfiguration(t *testing.T) {
+	for _, tc := range []struct {
+		input string
+		want  int64
+		bad   bool
+	}{
+		{`{}`, 64, false}, {`{"receiveLimits":null}`, 64, false},
+		{`{"receiveLimits":{}}`, 64, false},
+		{`{"receiveLimits":{"maxJSONDepth":null}}`, 64, false},
+		{`{"receiveLimits":{"maxJSONDepth":0}}`, 64, false},
+		{`{"receiveLimits":{"maxJSONDepth":1}}`, 1, false},
+		{`{"receiveLimits":{"maxJSONDepth":256}}`, 256, false},
+		{`{"receiveLimits":{"maxJSONDepth":257}}`, 257, false},
+		{`{"receiveLimits":{"maxJSONDepth":512}}`, 512, false},
+		{`{"receiveLimits":{"maxJSONDepth":1024}}`, 1024, false},
+		{`{"receiveLimits":{"maxJSONDepth":9223372036854775807}}`, 9223372036854775807, false},
+		{`{"receiveLimits":{"maxJSONDepth":-1}}`, 0, true},
+		{`{"receiveLimits":{"maxJSONDepth":1.5}}`, 0, true},
+		{`{"receiveLimits":{"maxJSONDepth":"512"}}`, 0, true},
+		{`{"receiveLimits":{"maxJSONDepth":true}}`, 0, true},
+		{`{"receiveLimits":{"maxJSONDepth":[]}}`, 0, true},
+		{`{"receiveLimits":{"maxJSONDepth":9223372036854775808}}`, 0, true},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			var cfg Config
+			err := json.Unmarshal([]byte(tc.input), &cfg)
+			if tc.bad {
+				if err == nil || !strings.Contains(err.Error(), "receiveLimits.maxJSONDepth") {
+					t.Fatalf("missing actionable configuration error: %v", err)
+				}
+				return
+			}
+			if err != nil || cfg.ReceiveLimits.maxJSONDepth() != tc.want {
+				t.Fatalf("depth=%d want=%d err=%v", cfg.ReceiveLimits.maxJSONDepth(), tc.want, err)
+			}
+		})
+	}
+}
+
+func nestedJSONForDepth(depth int) string {
+	return strings.Repeat(`{"data":`, depth) + `0` + strings.Repeat("}", depth)
+}
+
+func TestIncomingJSONDepth(t *testing.T) {
+	old := globalConfig.ReceiveLimits
+	t.Cleanup(func() { globalConfig.ReceiveLimits = old })
+	for _, tc := range []struct {
+		name, input string
+		limit       int64
+		bad         bool
+	}{
+		{"scalar", `0`, 1, false}, {"empty object", `{}`, 1, false}, {"empty array", `[]`, 1, false},
+		{"siblings", `{"a":{},"b":{}}`, 2, false},
+		{"mixed exact", `{"users":[{"name":"neko"}]}`, 3, false},
+		{"mixed over", `{"users":[{"name":"neko"}]}`, 2, true},
+		{"escaped text", `{"text":"\\\"{[\\\\[]}]\"","data":"\u007b"}`, 1, false},
+		{"default exact", nestedJSONForDepth(64), 0, false},
+		{"default over", nestedJSONForDepth(65), 0, true},
+		{"raised exact", nestedJSONForDepth(512), 512, false},
+		{"raised over", nestedJSONForDepth(513), 512, true},
+		{"raised 1024", nestedJSONForDepth(1024), 1024, false},
+		{"deep array", strings.Repeat("[", 513) + "0" + strings.Repeat("]", 513), 512, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if !json.Valid([]byte(tc.input)) {
+				t.Fatal("invalid test JSON")
+			}
+			globalConfig.ReceiveLimits.MaxJSONDepth = tc.limit
+			err := validateIncomingJSONDepth([]byte(tc.input))
+			if (err != nil) != tc.bad {
+				t.Fatalf("depth validation: %v", err)
+			}
+			if tc.bad && err.Error() != fmt.Sprintf("JSON nesting depth exceeds limit %d", globalConfig.ReceiveLimits.maxJSONDepth()) {
+				t.Fatalf("unexpected diagnostic: %v", err)
+			}
+		})
+	}
+}
+
+func TestJSONDuplicateValidation(t *testing.T) {
+	for _, tc := range []struct {
+		input, message string
+	}{
+		{`null`, ""}, {`[]`, ""}, {`{}`, ""}, {`[1,{"a":[]},null,true]`, ""},
+		{`{"a":{"x":1},"b":{"x":2}}`, ""},
+		{`{"a":1,"a":2}`, `duplicate key "a" at $`},
+		{`{"a":[0,{"b":1,"b":2}]}`, `duplicate key "b" at $.a[1]`},
+		{`{"a":1,"\u0061":2}`, `duplicate key "a" at $`},
+		{`{} {}`, "multiple top-level JSON values"},
+		{`{"a":`, "error"}, {`[`, "error"}, {`[1,]`, "error"}, {`}`, "error"}, {``, "error"},
+		{`{]`, "error"}, {`[}`, "error"}, {`{"a":}`, "error"}, {`[1 2]`, "error"},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			err := validateNoDuplicateJSONKeys([]byte(tc.input))
+			if tc.message == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || (tc.message != "error" && err.Error() != tc.message) {
+				t.Fatalf("error=%v want=%s", err, tc.message)
+			}
+		})
+	}
+	// Exercise the original amplification input without an incoming depth cap:
+	// local documents and explicitly raised limits must also remain inexpensive.
+	key := strings.Repeat("x", 256)
+	prefix, suffix := strings.Repeat(`{"`+key+`":`, 512), strings.Repeat("}", 512)
+	body := []byte(prefix + `0` + suffix)
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	err := validateNoDuplicateJSONKeys(body)
+	runtime.ReadMemStats(&after)
+	allocated := after.TotalAlloc - before.TotalAlloc
+	if err != nil || allocated > 8<<20 {
+		t.Fatalf("duplicate validation allocated %d bytes for %d-byte input: %v", allocated, len(body), err)
+	}
+	t.Logf("input=%d bytes allocated=%d bytes", len(body), allocated)
+	err = validateNoDuplicateJSONKeys([]byte(prefix + `{"duplicate":1,"duplicate":2}` + suffix))
+	if err == nil || len(err.Error()) > 1200 || !strings.Contains(err.Error(), "duplicate key") {
+		t.Fatalf("unbounded or missing duplicate diagnostic: %v", err)
+	}
+}
+
+func TestJSONDepthRequestTransports(t *testing.T) {
+	for _, transport := range []string{"http", "rpc", "mcp", "oauth", "stdio"} {
+		for _, tc := range []struct {
+			name  string
+			limit int64
+			depth int
+			bad   bool
+		}{
+			{"default exact", 0, 64, false}, {"default over", 0, 65, true},
+			{"raised exact", 512, 512, false}, {"raised over", 512, 513, true},
+		} {
+			t.Run(transport+"/"+tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				checkMarker, scriptMarker, verifyMarker := filepath.Join(dir, "check"), filepath.Join(dir, "script"), filepath.Join(dir, "verify")
+				check := writeFixtureFile(t, fmt.Sprintf(`nyanSaveFile(%q,"ran"); ({success:true,status:200,result:null});`, checkMarker))
+				script := writeFixtureFile(t, fmt.Sprintf(`nyanSaveFile(%q,"ran"); ({status:200,body:{ok:true}});`, scriptMarker))
+				verify := writeFixtureFile(t, fmt.Sprintf(`nyanSaveFile(%q,"ran"); ({authenticated:true,principal:{id:"test"}});`, verifyMarker))
+				config := APIConfig{"tool": {Script: script, ParamCheck: check}, "verify": {Script: verify}, "mcp": {
+					Type: apiTypeMCP, Transport: "streamable_http", ProtocolVersions: []string{mcpProtocol20251125}, Tools: []MCPToolConfig{{Name: "tool", API: "tool"}},
+				}}
+				completeTestOAuthConfiguration(t, config)
+				config["register"] = EndpointConfig{Script: script, ParamCheck: check}
+				router := newRequestRegressionRouter(t, config)
+				globalConfig.ReceiveLimits.MaxJSONDepth = tc.limit
+				body, path := nestedJSONForDepth(tc.depth), "/tool"
+				if transport == "rpc" {
+					path = "/nyan-rpc"
+					body = `{"jsonrpc":"2.0","id":1,"method":"tool","params":` + nestedJSONForDepth(tc.depth-1) + `}`
+				} else if transport == "mcp" || transport == "stdio" {
+					path = "/mcp"
+					body = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"tool","arguments":` + nestedJSONForDepth(tc.depth-2) + `}}`
+				} else if transport == "oauth" {
+					path = "/register"
+				}
+				var output []byte
+				status := 200
+				if transport == "stdio" {
+					state := mcpStdioReady
+					mcp := config["mcp"]
+					mcp.Transport = "stdio"
+					response := handleMCPStdioMessage(currentAPISnapshot(), mcp, &state, []byte(body))
+					output, _ = json.Marshal(response.Payload)
+					if !response.Respond || state != mcpStdioReady {
+						t.Fatal("stdio state changed")
+					}
+					if tc.bad {
+						next := handleMCPStdioMessage(currentAPISnapshot(), mcp, &state, []byte(`{"jsonrpc":"2.0","id":2,"method":"ping"}`))
+						encoded, _ := json.Marshal(next.Payload)
+						if !bytes.Contains(encoded, []byte(`"result"`)) {
+							t.Fatalf("next message failed: %s", encoded)
+						}
+					}
+				} else {
+					req := httptest.NewRequest("POST", "https://example.test"+path, strings.NewReader(body))
+					req.Header.Set("Content-Type", "application/json")
+					req.Header.Set("Accept", "application/json, text/event-stream")
+					req.Header.Set("MCP-Protocol-Version", mcpProtocol20251125)
+					rec := httptest.NewRecorder()
+					router.ServeHTTP(rec, req)
+					status, output = rec.Code, rec.Body.Bytes()
+				}
+				if tc.bad {
+					wantStatus := 200
+					if transport == "http" || transport == "oauth" {
+						wantStatus = 400
+					}
+					if status != wantStatus || !bytes.Contains(output, []byte("JSON nesting depth exceeds limit")) {
+						t.Fatalf("status=%d body=%s", status, output)
+					}
+					if wantStatus == 200 && (!bytes.Contains(output, []byte(`"code":-32600`)) || !bytes.Contains(output, []byte(`"id":null`))) {
+						t.Fatalf("wrong RPC error: %s", output)
+					}
+				} else if status != 200 || !bytes.Contains(output, []byte(`"ok":true`)) {
+					t.Fatalf("status=%d body=%s", status, output)
+				}
+				assertJSONRPCExecutionMarker(t, checkMarker, !tc.bad)
+				assertJSONRPCExecutionMarker(t, scriptMarker, !tc.bad)
+				assertJSONRPCExecutionMarker(t, verifyMarker, !tc.bad && transport == "mcp")
+			})
+		}
+	}
+}
+
+func TestJSONDepthWebSocket(t *testing.T) {
+	router := newRequestRegressionRouter(t, APIConfig{"channel": {}})
+	globalConfig.ReceiveLimits.MaxJSONDepth = 1
+	server := httptest.NewServer(router)
+	defer server.Close()
+	for _, body := range []string{`{"text":"{[\\\"]}"}`, `{"data":{}}`} {
+		conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/channel", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+		if err := conn.WriteMessage(websocket.TextMessage, []byte(body)); err != nil {
+			t.Fatal(err)
+		}
+		_, response, err := conn.ReadMessage()
+		conn.Close()
+		if strings.Contains(body, "data") {
+			if !websocket.IsCloseError(err, websocket.ClosePolicyViolation) {
+				t.Fatalf("expected close 1008: %v", err)
+			}
+		} else if err != nil || string(response) != body {
+			t.Fatalf("message changed: %s %v", response, err)
+		}
+	}
+}
+
+func TestJSONDepthWSClient(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		kind       int
+		limit      int64
+		bad        bool
+	}{
+		{"default exact", nestedJSONForDepth(64), websocket.TextMessage, 0, false},
+		{"default over", nestedJSONForDepth(65), websocket.TextMessage, 0, true},
+		{"raised exact", nestedJSONForDepth(512), websocket.TextMessage, 512, false},
+		{"raised over", nestedJSONForDepth(513), websocket.TextMessage, 512, true},
+		{"plain text", "plain text " + strings.Repeat("[", 65), websocket.TextMessage, 0, false},
+		{"binary", nestedJSONForDepth(65), websocket.BinaryMessage, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			newRequestRegressionRouter(t, APIConfig{})
+			globalConfig.ReceiveLimits.MaxJSONDepth = tc.limit
+			marker := filepath.Join(t.TempDir(), "script")
+			script := writeFixtureFile(t, fmt.Sprintf(`nyanSaveFile(%q,"ran"); "ack";`, marker))
+			closed := make(chan error, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, err := upgrader.Upgrade(w, r, nil)
+				if err != nil {
+					closed <- err
+					return
+				}
+				defer conn.Close()
+				_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+				if err := conn.WriteMessage(tc.kind, []byte(tc.body)); err != nil {
+					closed <- err
+					return
+				}
+				_, data, err := conn.ReadMessage()
+				if !tc.bad && (err != nil || string(data) != "ack") {
+					closed <- fmt.Errorf("ack=%q err=%v", data, err)
+					return
+				}
+				closed <- err
+			}))
+			defer server.Close()
+			cfg := wsClientConfig{name: "depth-test", scriptPath: script, connectURL: "ws" + strings.TrimPrefix(server.URL, "http")}
+			worker := newWSClientRuntime(cfg)
+			_, err := worker.connectAndListen(cfg)
+			var depthError *jsonDepthError
+			if errors.As(err, &depthError) != tc.bad {
+				t.Fatalf("unexpected client error: %v", err)
+			}
+			peerError := <-closed
+			if tc.bad {
+				if !websocket.IsCloseError(peerError, websocket.ClosePolicyViolation) {
+					t.Fatalf("expected peer close 1008: %v", peerError)
+				}
+			} else if peerError != nil {
+				t.Fatal(peerError)
+			}
+			assertJSONRPCExecutionMarker(t, marker, !tc.bad)
+		})
+	}
+}
+
 func TestReceiveLimitsConfiguration(t *testing.T) {
 	for _, tc := range []struct {
 		input    string
@@ -10332,5 +10731,362 @@ func TestNyanMCPHTTPContentTypeUsesMediaType(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestConfigurationEnvironmentPaths(t *testing.T) {
+	dir := t.TempDir()
+	assets := filepath.Join(t.TempDir(), "assets with spaces")
+	t.Setenv("NYAN_TEST_ASSETS", assets)
+	t.Setenv("NYAN_TEST_CHILD", "sub/api.json")
+	t.Setenv("NYAN_TEST_CHECK", "checks/input.js")
+	t.Setenv("NYAN_TEST_LITERAL", "${NYAN_TEST_SECOND}.js")
+	t.Setenv("NYAN_TEST_SECOND", "must-not-expand")
+	rootPath := filepath.Join(dir, "api.json")
+	writeTestFile(t, rootPath, `{"sub":{"type":"include","path":"$NYAN_TEST_CHILD"}}`)
+	writeTestFile(t, filepath.Join(dir, "sub", "api.json"), `{
+		"item":{"script":"${NYAN_TEST_ASSETS}/main.js","paramCheck":"$NYAN_TEST_CHECK","outCheck":"${NYAN_TEST_ASSETS}/out.js","description":"${NYAN_TEST_ASSETS}","html":"${NYAN_TEST_ASSETS}/page.html"},
+		"literal":{"script":"${NYAN_TEST_LITERAL}"},
+		"public":{"type":"public","path":"${NYAN_TEST_ASSETS}/public"}
+	}`)
+	loaded, err := readAPIConfigGraph(rootPath, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	definitions := loaded.Snapshot.Config
+	item := definitions["sub/item"]
+	paths := map[string][2]string{
+		"script":     {item.Script, filepath.Join(assets, "main.js")},
+		"paramCheck": {item.ParamCheck, filepath.Join(dir, "sub", "checks", "input.js")},
+		"outCheck":   {item.OutCheck, filepath.Join(assets, "out.js")},
+		"public":     {definitions["sub/public"].Path, filepath.Join(assets, "public")},
+		"literal":    {definitions["sub/literal"].Script, filepath.Join(dir, "sub", "${NYAN_TEST_SECOND}.js")},
+	}
+	paths["html"] = [2]string{item.HTML, filepath.Join(assets, "page.html")}
+	for name, pair := range paths {
+		if pair[0] != pair[1] {
+			t.Errorf("%s = %q, want %q", name, pair[0], pair[1])
+		}
+	}
+	if item.Description != "${NYAN_TEST_ASSETS}" {
+		t.Fatal("non-path setting was expanded")
+	}
+}
+
+func TestConfigurationEnvironmentConfigPaths(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("NYAN_TEST_CONFIG_DIR", "files")
+	var cfg Config
+	if err := json.Unmarshal([]byte(`{
+		"certPath":"${NYAN_TEST_CONFIG_DIR}/cert.pem",
+		"keyPath":"$NYAN_TEST_CONFIG_DIR/key.pem",
+		"javascript_include":["${NYAN_TEST_CONFIG_DIR}/common.js"],
+		"log":{"Filename":"${NYAN_TEST_CONFIG_DIR}/service.log"},
+		"oauth_state_directory":"${NYAN_TEST_CONFIG_DIR}/state",
+		"name":"${NYAN_TEST_CONFIG_DIR}"
+	}`), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	adjustConfigPaths(dir, &cfg)
+	paths := map[string][2]string{
+		"cert":    {cfg.CertFile, filepath.Join(dir, "files", "cert.pem")},
+		"key":     {cfg.KeyFile, filepath.Join(dir, "files", "key.pem")},
+		"include": {cfg.JavaScriptInclude[0], filepath.Join(dir, "files", "common.js")},
+		"log":     {cfg.Log.Filename, filepath.Join(dir, "files", "service.log")},
+		"state":   {cfg.OAuthStateRoot, filepath.Join(dir, "files", "state")},
+	}
+	for name, pair := range paths {
+		if pair[0] != pair[1] {
+			t.Errorf("%s = %q, want %q", name, pair[0], pair[1])
+		}
+	}
+	if cfg.Name != "${NYAN_TEST_CONFIG_DIR}" {
+		t.Fatal("non-path setting was expanded")
+	}
+}
+
+func TestConfigurationEnvironmentRejectsBlankChecks(t *testing.T) {
+	for _, field := range []string{"paramCheck", "paramcheck", "check", "outCheck", "outcheck"} {
+		for _, value := range []string{`""`, `"  "`, `null`, `false`, `0`, `[]`, `{}`, `"${NYAN_TEST_EMPTY_CHECK}"`, `"$NYAN_TEST_EMPTY_CHECK"`} {
+			for _, unset := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/unset=%t", field, value, unset), func(t *testing.T) {
+					t.Setenv("NYAN_TEST_EMPTY_CHECK", "")
+					if unset {
+						if err := os.Unsetenv("NYAN_TEST_EMPTY_CHECK"); err != nil {
+							t.Fatal(err)
+						}
+					}
+					dir := t.TempDir()
+					rootPath := filepath.Join(dir, "api.json")
+					writeTestFile(t, rootPath, `{"sub":{"type":"include","path":"child.json"}}`)
+					writeTestFile(t, filepath.Join(dir, "child.json"), `{"item":{"script":"main.js","`+field+`":`+value+`}}`)
+					if _, err := readAPIConfigGraph(rootPath, dir); err == nil || !strings.Contains(err.Error(), field) {
+						t.Fatalf("invalid check accepted or error lost field: %v", err)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestConfigurationEnvironmentParamCheckHTTP(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	dir := t.TempDir()
+	check := filepath.Join(dir, "input.js")
+	writeTestFile(t, check, `({success:false,status:403,result:{message:"env-check"}});`)
+	t.Setenv("NYAN_TEST_HTTP_CHECK", check)
+	rootPath := filepath.Join(dir, "api.json")
+	writeTestFile(t, rootPath, `{"item":{"script":"missing-body.js","paramCheck":"${NYAN_TEST_HTTP_CHECK}"}}`)
+	loaded, err := readAPIConfigGraph(rootPath, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := newRequestRegressionRouter(t, loaded.Snapshot.Config)
+	request := httptest.NewRequest(http.MethodGet, "/item", nil)
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	if response.Code != http.StatusForbidden || !strings.Contains(response.Body.String(), "env-check") {
+		t.Fatalf("check did not run: HTTP %d %s", response.Code, response.Body.String())
+	}
+	if err := os.Remove(check); err != nil {
+		t.Fatal(err)
+	}
+	response = httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	if response.Code != http.StatusInternalServerError {
+		t.Fatalf("missing check did not fail: HTTP %d %s", response.Code, response.Body.String())
+	}
+}
+
+func TestConfigurationEnvironmentParamCheckReload(t *testing.T) {
+	t.Setenv("NYAN_TEST_EMPTY_CHECK", "")
+	dir := t.TempDir()
+	rootPath := filepath.Join(dir, "api.json")
+	writeTestFile(t, rootPath, `{"item":{"description":"active"}}`)
+	initial, err := readAPIConfigGraph(rootPath, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldSnapshot, oldManager := currentAPISnapshot(), backgroundRuntimes
+	publishAPISnapshot(initial.Snapshot)
+	backgroundRuntimes = nil
+	t.Cleanup(func() { publishAPISnapshot(oldSnapshot); backgroundRuntimes = oldManager })
+	writeTestFile(t, rootPath, `{"item":{"paramCheck":"${NYAN_TEST_EMPTY_CHECK}"}}`)
+	observed, reloaded, err := reloadAPIConfigGraphIfChanged(rootPath, dir, initial.Snapshot.FileStates)
+	if err == nil || reloaded || currentAPISnapshot() != initial.Snapshot {
+		t.Fatalf("invalid check replaced active snapshot: reload=%t err=%v", reloaded, err)
+	}
+	writeTestFile(t, rootPath, `{"item":{"paramCheck":"check.js"}}`)
+	_, reloaded, err = reloadAPIConfigGraphIfChanged(rootPath, dir, observed)
+	if err != nil || !reloaded {
+		t.Fatalf("recovery failed: reload=%t err=%v", reloaded, err)
+	}
+}
+
+func TestConfigurationEnvironmentOutCheckHTTP(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	dir := t.TempDir()
+	writeTestFile(t, filepath.Join(dir, "body.js"), `({status:200,body:"body-result",result:"body-result"});`)
+	check := filepath.Join(dir, "output.js")
+	writeTestFile(t, check, `({success:false,status:403,result:{message:"env-check"}});`)
+	t.Setenv("NYAN_TEST_HTTP_CHECK", check)
+	rootPath := filepath.Join(dir, "api.json")
+	writeTestFile(t, rootPath, `{"item":{"script":"body.js","outCheck":"${NYAN_TEST_HTTP_CHECK}"}}`)
+	loaded, err := readAPIConfigGraph(rootPath, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := newRequestRegressionRouter(t, loaded.Snapshot.Config)
+	request := httptest.NewRequest(http.MethodGet, "/item", nil)
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	if response.Code != http.StatusForbidden || !strings.Contains(response.Body.String(), "env-check") {
+		t.Fatalf("check did not run: HTTP %d %s", response.Code, response.Body.String())
+	}
+	if err := os.Remove(check); err != nil {
+		t.Fatal(err)
+	}
+	response = httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	if response.Code != http.StatusInternalServerError {
+		t.Fatalf("missing check did not fail: HTTP %d %s", response.Code, response.Body.String())
+	}
+}
+
+func TestConfigurationEnvironmentOutCheckReload(t *testing.T) {
+	t.Setenv("NYAN_TEST_EMPTY_CHECK", "")
+	dir := t.TempDir()
+	rootPath := filepath.Join(dir, "api.json")
+	writeTestFile(t, rootPath, `{"item":{"description":"active"}}`)
+	initial, err := readAPIConfigGraph(rootPath, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldSnapshot, oldManager := currentAPISnapshot(), backgroundRuntimes
+	publishAPISnapshot(initial.Snapshot)
+	backgroundRuntimes = nil
+	t.Cleanup(func() { publishAPISnapshot(oldSnapshot); backgroundRuntimes = oldManager })
+	writeTestFile(t, rootPath, `{"item":{"outCheck":"${NYAN_TEST_EMPTY_CHECK}"}}`)
+	observed, reloaded, err := reloadAPIConfigGraphIfChanged(rootPath, dir, initial.Snapshot.FileStates)
+	if err == nil || reloaded || currentAPISnapshot() != initial.Snapshot {
+		t.Fatalf("invalid check replaced active snapshot: reload=%t err=%v", reloaded, err)
+	}
+	writeTestFile(t, rootPath, `{"item":{"outCheck":"check.js"}}`)
+	_, reloaded, err = reloadAPIConfigGraphIfChanged(rootPath, dir, observed)
+	if err != nil || !reloaded {
+		t.Fatalf("recovery failed: reload=%t err=%v", reloaded, err)
+	}
+}
+
+func TestConfigurationCheckPathCompatibility(t *testing.T) {
+	t.Setenv("NYAN_TEST_RELATIVE_CHECK", "checks/permission.js")
+	t.Setenv("NYAN_TEST_EMPTY_PREFIX", "")
+	for _, field := range []string{"paramCheck", "paramcheck", "check", "outCheck", "outcheck"} {
+		t.Run(field, func(t *testing.T) {
+			dir := t.TempDir()
+			rootPath := filepath.Join(dir, "api.json")
+			for _, value := range []string{"checks/permission.js", "${NYAN_TEST_RELATIVE_CHECK}", "${NYAN_TEST_EMPTY_PREFIX}/checks/permission.js"} {
+				writeTestFile(t, rootPath, `{"item":{"script":"body.js","`+field+`":`+fmt.Sprintf("%q", value)+`}}`)
+				loaded, err := readAPIConfigGraph(rootPath, dir)
+				if err != nil {
+					t.Fatalf("valid check rejected: %v", err)
+				}
+				entry := loaded.Snapshot.Config["item"]
+				got := entry.ParamCheck
+				if field == "outCheck" || field == "outcheck" {
+					got = entry.OutCheck
+				}
+				want := filepath.Join(dir, "checks", "permission.js")
+				if strings.Contains(value, "EMPTY_PREFIX") {
+					want = filepath.FromSlash("/checks/permission.js")
+					if !filepath.IsAbs(want) {
+						want = filepath.Join(dir, want)
+					}
+				}
+				if got != want {
+					t.Fatalf("check path=%q want=%q", got, want)
+				}
+			}
+			// Omission is the supported way to disable either check.
+			writeTestFile(t, rootPath, `{"item":{"script":"body.js"}}`)
+			if _, err := readAPIConfigGraph(rootPath, dir); err != nil {
+				t.Fatalf("omitted checks rejected: %v", err)
+			}
+		})
+	}
+	for _, definition := range []string{
+		`{"paramCheck":"good.js","paramcheck":""}`,
+		`{"paramCheck":"good.js","check":null}`,
+		`{"outCheck":"good.js","outcheck":"${NYAN_TEST_EMPTY_PREFIX}"}`,
+	} {
+		dir := t.TempDir()
+		rootPath := filepath.Join(dir, "api.json")
+		writeTestFile(t, rootPath, `{"item":`+definition+`}`)
+		if _, err := readAPIConfigGraph(rootPath, dir); err == nil {
+			t.Fatal("empty alias was hidden by a valid primary field")
+		}
+	}
+}
+
+func TestTLSPathConfiguration(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"cert.pem", "key.pem"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("existence check fixture"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("NYAN_TEST_TLS_CERT", "cert.pem")
+	t.Setenv("NYAN_TEST_TLS_KEY", "key.pem")
+	t.Setenv("NYAN_TEST_TLS_BLANK", "")
+	t.Setenv("NYAN_TEST_TLS_UNSET", "")
+	if err := os.Unsetenv("NYAN_TEST_TLS_UNSET"); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, config       string
+		wantTLS, wantError bool
+	}{
+		{"omitted", `{}`, false, false},
+		{"empty", `{"certPath":"","keyPath":""}`, false, false},
+		{"null", `{"certPath":null,"keyPath":null}`, false, false},
+		{"empty environment", `{"certPath":"${NYAN_TEST_TLS_BLANK}","keyPath":"$NYAN_TEST_TLS_BLANK"}`, false, false},
+		{"unset environment", `{"certPath":"${NYAN_TEST_TLS_UNSET}","keyPath":"$NYAN_TEST_TLS_UNSET"}`, false, false},
+		{"relative pair", `{"certPath":"cert.pem","keyPath":"key.pem"}`, true, false},
+		{"environment pair", `{"certPath":"${NYAN_TEST_TLS_CERT}","keyPath":"$NYAN_TEST_TLS_KEY"}`, true, false},
+		{"cert only", `{"certPath":"cert.pem"}`, false, true},
+		{"key only", `{"keyPath":"key.pem"}`, false, true},
+		{"empty key", `{"certPath":"cert.pem","keyPath":""}`, false, true},
+		{"empty cert", `{"certPath":"","keyPath":"key.pem"}`, false, true},
+		{"environment key empty", `{"certPath":"${NYAN_TEST_TLS_CERT}","keyPath":"${NYAN_TEST_TLS_UNSET}"}`, false, true},
+		{"environment cert empty", `{"certPath":"${NYAN_TEST_TLS_UNSET}","keyPath":"${NYAN_TEST_TLS_KEY}"}`, false, true},
+		{"missing cert", `{"certPath":"missing.pem","keyPath":"key.pem"}`, false, true},
+		{"missing key", `{"certPath":"cert.pem","keyPath":"missing.pem"}`, false, true},
+		{"both missing", `{"certPath":"missing-cert.pem","keyPath":"missing-key.pem"}`, false, true},
+		{"directory", `{"certPath":".","keyPath":"key.pem"}`, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var cfg Config
+			if err := json.Unmarshal([]byte(tc.config), &cfg); err != nil {
+				t.Fatal(err)
+			}
+			adjustConfigPaths(dir, &cfg)
+			err := validateTLSPaths(cfg.CertFile, cfg.KeyFile)
+			if (err != nil) != tc.wantError {
+				t.Fatalf("error=%v wantError=%t", err, tc.wantError)
+			}
+			if err == nil && (cfg.CertFile != "" && cfg.KeyFile != "") != tc.wantTLS {
+				t.Fatal("wrong HTTP/HTTPS selection")
+			}
+		})
+	}
+}
+
+// Run main in a subprocess so a fatal configuration error cannot end the test runner.
+func TestTLSStartupCommandHelper(t *testing.T) {
+	if os.Getenv("NYAN_TLS_STARTUP_HELPER") != "1" {
+		return
+	}
+	for i, arg := range os.Args {
+		if arg == "--" {
+			os.Args = append([]string{os.Args[0]}, os.Args[i+1:]...)
+			main()
+			os.Exit(0)
+		}
+	}
+	os.Exit(2)
+}
+
+func TestTLSInvalidPathsStopStartup(t *testing.T) {
+	for _, fields := range []string{
+		`"certPath":"cert.pem"`,
+		`"keyPath":"key.pem"`,
+		`"certPath":"cert.pem","keyPath":"${NYAN_TEST_TLS_STARTUP_EMPTY}"`,
+		`"certPath":"missing.pem","keyPath":"key.pem"`,
+		`"certPath":"cert.pem","keyPath":"missing.pem"`,
+	} {
+		t.Run(fields, func(t *testing.T) {
+			t.Setenv("NYAN_TEST_TLS_STARTUP_EMPTY", "")
+			dir := t.TempDir()
+			configPath, apiPath := filepath.Join(dir, "config.json"), filepath.Join(dir, "api.json")
+			for name, body := range map[string]string{
+				"cert.pem": "existence check fixture", "key.pem": "existence check fixture",
+				"api.json": `{}`, "config.json": `{"Port":8080,"log":{"EnableLogging":false},` + fields + `}`,
+			} {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestTLSStartupCommandHelper$", "--", "--config", configPath, "--api", apiPath)
+			cmd.Env = append(os.Environ(), "NYAN_TLS_STARTUP_HELPER=1")
+			output, err := cmd.CombinedOutput()
+			if err == nil || ctx.Err() != nil || !strings.Contains(string(output), "tls_config_invalid") {
+				t.Fatalf("startup did not reject invalid TLS: err=%v output=%s", err, output)
+			}
+			if strings.Contains(string(output), "http_server_starting") || strings.Contains(string(output), "api_config_loaded") {
+				t.Fatalf("runtime started before TLS validation: %s", output)
+			}
+		})
 	}
 }

@@ -31,7 +31,8 @@
   },
   "receiveLimits": {
     "httpBodyBytes": "20MB",
-    "webSocketMessageBytes": "20MB"
+    "webSocketMessageBytes": "20MB",
+    "maxJSONDepth": 64
   },
   "APIHotReload": {
     "Enabled": true,

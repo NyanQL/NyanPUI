@@ -51,14 +51,16 @@ import (
 	"golang.org/x/text/transform"
 )
 
-// ReceiveLimitsConfig bounds incoming bodies and WebSocket messages, in bytes.
+// ReceiveLimitsConfig bounds incoming byte counts and JSON nesting depth.
 // Zero keeps a safe default; negative limits are configuration errors.
 type ReceiveLimitsConfig struct {
 	HTTPBodyBytes         int64 `json:"httpBodyBytes"`
 	WebSocketMessageBytes int64 `json:"webSocketMessageBytes"`
+	MaxJSONDepth          int64 `json:"maxJSONDepth"`
 }
 
 const defaultReceiveBytes int64 = 20 << 20
+const defaultMaxJSONDepth int64 = 64
 
 // receiveByteCount accepts legacy byte counts and human-readable binary units.
 type receiveByteCount int64
@@ -114,11 +116,18 @@ func (limits *ReceiveLimitsConfig) UnmarshalJSON(data []byte) error {
 	var decoded struct {
 		HTTPBodyBytes         receiveByteCount `json:"httpBodyBytes"`
 		WebSocketMessageBytes receiveByteCount `json:"webSocketMessageBytes"`
+		MaxJSONDepth          json.RawMessage  `json:"maxJSONDepth"`
 	}
 	if err := json.Unmarshal(data, &decoded); err != nil {
 		return err
 	}
-	*limits = ReceiveLimitsConfig{HTTPBodyBytes: int64(decoded.HTTPBodyBytes), WebSocketMessageBytes: int64(decoded.WebSocketMessageBytes)}
+	var maxDepth int64
+	if len(decoded.MaxJSONDepth) > 0 {
+		if err := json.Unmarshal(decoded.MaxJSONDepth, &maxDepth); err != nil || maxDepth < 0 {
+			return fmt.Errorf("receiveLimits.maxJSONDepth requires a non-negative integer within int64 range")
+		}
+	}
+	*limits = ReceiveLimitsConfig{HTTPBodyBytes: int64(decoded.HTTPBodyBytes), WebSocketMessageBytes: int64(decoded.WebSocketMessageBytes), MaxJSONDepth: maxDepth}
 	return nil
 }
 
@@ -134,6 +143,64 @@ func (limits ReceiveLimitsConfig) webSocketMessageBytes() int64 {
 		return limits.WebSocketMessageBytes
 	}
 	return defaultReceiveBytes
+}
+
+func (limits ReceiveLimitsConfig) maxJSONDepth() int64 {
+	if limits.MaxJSONDepth > 0 {
+		return limits.MaxJSONDepth
+	}
+	return defaultMaxJSONDepth
+}
+
+type jsonDepthError struct{ limit int64 }
+
+func (err *jsonDepthError) Error() string {
+	return fmt.Sprintf("JSON nesting depth exceeds limit %d", err.limit)
+}
+
+// Check the wire document before decoding containers or duplicate keys. This
+// scan uses constant space, ignores delimiters inside strings, and stops at the
+// first excessive opening delimiter. Syntax validation remains with the decoder.
+func validateIncomingJSONDepth(data []byte) error {
+	limit := globalConfig.ReceiveLimits.maxJSONDepth()
+	var depth int64
+	inString, escaped := false, false
+	for _, char := range data {
+		if inString {
+			if escaped {
+				escaped = false
+			} else if char == '\\' {
+				escaped = true
+			} else if char == '"' {
+				inString = false
+			}
+			continue
+		}
+		switch char {
+		case '"':
+			inString = true
+		case '{', '[':
+			depth++
+			if depth > limit {
+				return &jsonDepthError{limit: limit}
+			}
+		case '}', ']':
+			if depth == 0 {
+				// An unmatched close is invalid JSON; the decoder will reject it.
+				return nil
+			}
+			depth--
+		}
+	}
+	return nil
+}
+
+func jsonInputErrorMessage(err error, fallback string) string {
+	var depthError *jsonDepthError
+	if errors.As(err, &depthError) {
+		return depthError.Error()
+	}
+	return fallback
 }
 
 // Avoid net/http draining a body that the rejected client may never send.
@@ -321,6 +388,16 @@ type MCPRateLimit struct {
 	Window   string `json:"window"`
 }
 
+func (limit *MCPRateLimit) UnmarshalJSON(data []byte) error {
+	type alias MCPRateLimit
+	var decoded alias
+	if err := decodeExactAPIFields(data, &decoded); err != nil {
+		return err
+	}
+	*limit = MCPRateLimit(decoded)
+	return nil
+}
+
 type MCPOAuthHooks struct {
 	AuthorizationServerMetadata  string   `json:"authorizationServerMetadata,omitempty"`
 	ProtectedResourceMetadataAPI string   `json:"protectedResourceMetadata,omitempty"`
@@ -335,7 +412,7 @@ type MCPOAuthHooks struct {
 func (oauth *MCPOAuthHooks) UnmarshalJSON(data []byte) error {
 	type alias MCPOAuthHooks
 	var decoded alias
-	if err := json.Unmarshal(data, &decoded); err != nil {
+	if err := decodeExactAPIFields(data, &decoded); err != nil {
 		return err
 	}
 	var object map[string]json.RawMessage
@@ -373,7 +450,7 @@ func (tool *MCPToolConfig) UnmarshalJSON(data []byte) error {
 	}
 	type alias MCPToolConfig
 	var decoded alias
-	if err := json.Unmarshal(data, &decoded); err != nil {
+	if err := decodeExactAPIFields(data, &decoded); err != nil {
 		return err
 	}
 	*tool = MCPToolConfig(decoded)
@@ -386,20 +463,62 @@ type TriggerConfig struct {
 	Value string `json:"value"`
 }
 
+func (trigger *TriggerConfig) UnmarshalJSON(data []byte) error {
+	type alias TriggerConfig
+	var decoded alias
+	if err := decodeExactAPIFields(data, &decoded); err != nil {
+		return err
+	}
+	*trigger = TriggerConfig(decoded)
+	return nil
+}
+
+// Decode api.json struct fields by their exact JSON tags. encoding/json's
+// case-insensitive struct matching must not turn an unknown key into a setting.
+// Targets are flat structs; nested configuration types apply their own decoders.
+// Maps (API names, schemas and annotations) retain their original keys.
+func decodeExactAPIFields(data []byte, target interface{}) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	value := reflect.ValueOf(target).Elem()
+	typ := value.Type()
+	for i := 0; i < typ.NumField(); i++ {
+		field := typ.Field(i)
+		name := strings.SplitN(field.Tag.Get("json"), ",", 2)[0]
+		if field.PkgPath != "" || name == "" || name == "-" {
+			continue
+		}
+		if raw, exists := fields[name]; exists {
+			if err := json.Unmarshal(raw, value.Field(i).Addr().Interface()); err != nil {
+				return fmt.Errorf("%s: %w", name, err)
+			}
+		}
+	}
+	return nil
+}
+
 func (e *EndpointConfig) UnmarshalJSON(data []byte) error {
+	if err := validateCheckPaths(data); err != nil {
+		return err
+	}
 	type endpointConfigAlias EndpointConfig
+	var decoded endpointConfigAlias
+	if err := decodeExactAPIFields(data, &decoded); err != nil {
+		return err
+	}
 	var raw struct {
-		endpointConfigAlias
 		ParamCheckLower string          `json:"paramcheck"`
 		Check           string          `json:"check"`
 		OutCheckLower   string          `json:"outcheck"`
 		Transports      json.RawMessage `json:"transports"`
 	}
-	if err := json.Unmarshal(data, &raw); err != nil {
+	if err := decodeExactAPIFields(data, &raw); err != nil {
 		return err
 	}
 
-	*e = EndpointConfig(raw.endpointConfigAlias)
+	*e = EndpointConfig(decoded)
 	if strings.TrimSpace(e.ParamCheck) == "" {
 		e.ParamCheck = raw.ParamCheckLower
 	}
@@ -894,6 +1013,11 @@ func main() {
 	if err := setupLogger(configBaseDir); err != nil {
 		fatalStartupError("log_level_invalid", err, paths.Config.Path)
 	}
+	if !mcpStdio {
+		if err := validateTLSPaths(config.CertFile, config.KeyFile); err != nil {
+			fatalServiceError("tls_config_invalid", err)
+		}
+	}
 	nyanMCPClient, err = loadNyanMCPConfig(globalConfig.MCPClient)
 	if err != nil {
 		fatalServiceError("mcp_client_config_failed", err)
@@ -1013,6 +1137,34 @@ func resolvePath(baseDir, path string) string {
 	return filepath.Join(baseDir, path)
 }
 
+// Expand only configuration filesystem paths, once, before resolving their base.
+// Runtime filenames and non-path settings are not environment templates.
+func resolveConfigPathFromBase(baseDir, pathValue string) string {
+	return resolvePathFromBase(baseDir, os.ExpandEnv(pathValue))
+}
+
+// An explicitly configured check must not silently become an absent check.
+func validateCheckPaths(data []byte) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	for _, name := range []string{"paramCheck", "paramcheck", "check", "outCheck", "outcheck"} {
+		raw, exists := fields[name]
+		if !exists {
+			continue
+		}
+		var path string
+		if err := json.Unmarshal(raw, &path); err != nil {
+			return fmt.Errorf("%s must be a non-empty file path: %w", name, err)
+		}
+		if strings.TrimSpace(os.ExpandEnv(path)) == "" {
+			return fmt.Errorf("%s must be a non-empty file path after environment expansion; omit it to disable the check", name)
+		}
+	}
+	return nil
+}
+
 func resolvePathFromBase(baseDir, pathValue string) string {
 	if strings.TrimSpace(pathValue) == "" || filepath.IsAbs(pathValue) {
 		return pathValue
@@ -1084,13 +1236,33 @@ func resolveExistingServiceFilePath(pathValue, label, source string) (string, er
 	return resolvedPath, nil
 }
 
+// Both empty paths select HTTP. HTTPS requires both files before startup.
+func validateTLSPaths(certPath, keyPath string) error {
+	if certPath == "" && keyPath == "" {
+		return nil
+	}
+	if certPath == "" || keyPath == "" {
+		return fmt.Errorf("certPath and keyPath must both be configured or both be empty")
+	}
+	for _, field := range []struct{ name, path string }{{"certPath", certPath}, {"keyPath", keyPath}} {
+		info, err := os.Stat(field.path)
+		if err != nil {
+			return fmt.Errorf("invalid %s: %w", field.name, err)
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("%s must refer to a regular file", field.name)
+		}
+	}
+	return nil
+}
+
 func adjustConfigPaths(configBaseDir string, config *Config) {
-	config.CertFile = resolvePathFromBase(configBaseDir, config.CertFile)
-	config.KeyFile = resolvePathFromBase(configBaseDir, config.KeyFile)
-	config.Log.Filename = resolvePathFromBase(configBaseDir, config.Log.Filename)
-	config.OAuthStateRoot = resolvePathFromBase(configBaseDir, config.OAuthStateRoot)
+	config.CertFile = resolveConfigPathFromBase(configBaseDir, config.CertFile)
+	config.KeyFile = resolveConfigPathFromBase(configBaseDir, config.KeyFile)
+	config.Log.Filename = resolveConfigPathFromBase(configBaseDir, config.Log.Filename)
+	config.OAuthStateRoot = resolveConfigPathFromBase(configBaseDir, config.OAuthStateRoot)
 	for i, includePath := range config.JavaScriptInclude {
-		config.JavaScriptInclude[i] = resolvePathFromBase(configBaseDir, includePath)
+		config.JavaScriptInclude[i] = resolveConfigPathFromBase(configBaseDir, includePath)
 	}
 }
 
@@ -1124,13 +1296,13 @@ func loadAPIConfig(filePath string, apiBaseDir string) error {
 
 func adjustAPIConfigPaths(config APIConfig, apiBaseDir string) {
 	for apiKey, endpoint := range config {
-		endpoint.Script = resolvePathFromBase(apiBaseDir, endpoint.Script)
-		endpoint.HTML = resolvePathFromBase(apiBaseDir, endpoint.HTML)
+		endpoint.Script = resolveConfigPathFromBase(apiBaseDir, endpoint.Script)
+		endpoint.HTML = resolveConfigPathFromBase(apiBaseDir, endpoint.HTML)
 		if strings.TrimSpace(endpoint.Type) != apiTypeMCP {
-			endpoint.Path = resolvePathFromBase(apiBaseDir, endpoint.Path)
+			endpoint.Path = resolveConfigPathFromBase(apiBaseDir, endpoint.Path)
 		}
-		endpoint.ParamCheck = resolvePathFromBase(apiBaseDir, endpoint.ParamCheck)
-		endpoint.OutCheck = resolvePathFromBase(apiBaseDir, endpoint.OutCheck)
+		endpoint.ParamCheck = resolveConfigPathFromBase(apiBaseDir, endpoint.ParamCheck)
+		endpoint.OutCheck = resolveConfigPathFromBase(apiBaseDir, endpoint.OutCheck)
 		config[apiKey] = endpoint
 	}
 }
@@ -1171,7 +1343,7 @@ func handleAPIRequestWithSnapshot(c *gin.Context, snapshot *APIConfigSnapshot, c
 
 	allParams, err := collectRequestParams(c, "")
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid JSON data"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": jsonInputErrorMessage(err, "Invalid JSON data")})
 		return
 	}
 
@@ -1238,7 +1410,7 @@ func handleAPIRequestWithSnapshot(c *gin.Context, snapshot *APIConfigSnapshot, c
 func handleWebSocketWithSnapshot(c *gin.Context, snapshot *APIConfigSnapshot, endpoint string, config EndpointConfig) {
 	allParams, err := collectRequestParams(c, endpoint)
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request parameters"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": jsonInputErrorMessage(err, "Invalid request parameters")})
 		return
 	}
 	exePath, err := os.Executable()
@@ -1271,6 +1443,10 @@ func handleWebSocketWithSnapshot(c *gin.Context, snapshot *APIConfigSnapshot, en
 			break
 		}
 		serviceLog(slog.LevelDebug, "websocket_message_received", "endpoint", endpoint, "bytes", len(message))
+		if err := validateIncomingJSONDepth(message); err != nil {
+			_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.ClosePolicyViolation, err.Error()), time.Now().Add(time.Second))
+			break
+		}
 		var req map[string]interface{}
 		if err := json.Unmarshal(message, &req); err != nil {
 			_ = conn.WriteMessage(messageType, []byte("Invalid JSON"))
@@ -1636,6 +1812,9 @@ func collectRequestParams(c *gin.Context, defaultAPI string) (map[string]interfa
 		var requestData map[string]interface{}
 		// Empty bodies add no parameters; non-empty bodies must be one JSON document.
 		if len(bytes.TrimSpace(body)) > 0 {
+			if err := validateIncomingJSONDepth(body); err != nil {
+				return nil, err
+			}
 			if err := json.Unmarshal(body, &requestData); err != nil {
 				return nil, err
 			}
@@ -2263,7 +2442,7 @@ func servePublicEndpointWithSnapshot(c *gin.Context, snapshot *APIConfigSnapshot
 	requestedPath := strings.TrimPrefix(strings.TrimPrefix(requestPath, endpoint), "/")
 	allParams, err := collectRequestParams(c, endpoint)
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid JSON data"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": jsonInputErrorMessage(err, "Invalid JSON data")})
 		return
 	}
 	allParams["nyan_public_endpoint"] = endpoint
@@ -3365,6 +3544,22 @@ func isJSONRPCCallableAPI(config APIConfig, name string) bool {
 func handleJSONRPC(c *gin.Context) {
 	serviceLog(slog.LevelDebug, "jsonrpc_request_received")
 
+	body, err := readBoundedRequestBody(c.Writer, c.Request, globalConfig.ReceiveLimits.httpBodyBytes())
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "request body is too large"})
+		} else {
+			respondJSONRPCError(c, nil, -32700, "Parse error", nil)
+		}
+		return
+	}
+	if err := validateIncomingJSONDepth(body); err != nil {
+		respondJSONRPCError(c, nil, -32600, err.Error(), nil)
+		return
+	}
+	c.Request.Body = io.NopCloser(bytes.NewReader(body))
+
 	// 1) リクエストボディを読み込み、JSONRPCRequest にパース
 	var rpcReq JSONRPCRequest
 	if err := c.ShouldBindJSON(&rpcReq); err != nil {
@@ -4062,7 +4257,7 @@ func (loader *apiGraphLoader) loadFile(path, identity string, data []byte, prefi
 		var header struct {
 			Type string `json:"type"`
 		}
-		if err := json.Unmarshal(definitions[name], &header); err != nil {
+		if err := decodeExactAPIFields(definitions[name], &header); err != nil {
 			return fmt.Errorf("decode API definition %q in %s: %w", name, path, err)
 		}
 		if strings.TrimSpace(header.Type) == apiTypeInclude {
@@ -4084,7 +4279,7 @@ func (loader *apiGraphLoader) loadFile(path, identity string, data []byte, prefi
 		var header struct {
 			Type string `json:"type"`
 		}
-		_ = json.Unmarshal(raw, &header)
+		_ = decodeExactAPIFields(raw, &header)
 		if strings.TrimSpace(header.Type) == apiTypeInclude {
 			var fields map[string]json.RawMessage
 			if err := json.Unmarshal(raw, &fields); err != nil {
@@ -4096,9 +4291,10 @@ func (loader *apiGraphLoader) loadFile(path, identity string, data []byte, prefi
 				}
 			}
 			var include apiIncludeDefinition
-			if err := json.Unmarshal(raw, &include); err != nil {
+			if err := decodeExactAPIFields(raw, &include); err != nil {
 				return fmt.Errorf("include %q: %w", name, err)
 			}
+			include.Path = os.ExpandEnv(include.Path)
 			if strings.TrimSpace(include.Path) == "" {
 				return fmt.Errorf("include %q: path is empty", name)
 			}
@@ -4142,68 +4338,103 @@ func joinAPIName(prefix, name string) string {
 	return prefix + "/" + name
 }
 
-func validateNoDuplicateJSONKeys(data []byte) error {
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	if err := consumeJSONValue(decoder, "$", nil); err != nil {
-		return err
-	}
-	if _, err := decoder.Token(); err != io.EOF {
-		if err == nil {
-			return fmt.Errorf("multiple top-level JSON values")
-		}
-		return err
-	}
-	return nil
+type jsonValidationFrame struct {
+	kind    json.Delim
+	keys    map[string]struct{}
+	key     string
+	index   int
+	wantKey bool
 }
 
-func consumeJSONValue(decoder *json.Decoder, path string, first json.Token) error {
-	token := first
-	var err error
-	if token == nil {
-		token, err = decoder.Token()
+// Iterate rather than recurse, and retain only individual path components.
+// Successful validation never constructs diagnostic paths, so even a raised
+// receive depth limit cannot cause quadratic path-string allocation.
+func validateNoDuplicateJSONKeys(data []byte) error {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	var stack []jsonValidationFrame
+	complete := false
+	finishValue := func() {
+		if len(stack) == 0 {
+			complete = true
+		} else if parent := &stack[len(stack)-1]; parent.kind == '{' {
+			parent.wantKey = true
+		} else {
+			parent.index++
+		}
+	}
+	for {
+		value, err := decoder.Token()
 		if err != nil {
+			if err == io.EOF && complete {
+				return nil
+			}
 			return err
 		}
-	}
-	delim, ok := token.(json.Delim)
-	if !ok {
-		return nil
-	}
-	switch delim {
-	case '{':
-		seen := map[string]struct{}{}
-		for decoder.More() {
-			keyToken, err := decoder.Token()
-			if err != nil {
-				return err
-			}
-			key, ok := keyToken.(string)
-			if !ok {
-				return fmt.Errorf("invalid object key at %s", path)
-			}
-			if _, exists := seen[key]; exists {
-				return fmt.Errorf("duplicate key %q at %s", key, path)
-			}
-			seen[key] = struct{}{}
-			if err := consumeJSONValue(decoder, path+"."+key, nil); err != nil {
-				return err
+		if complete {
+			return fmt.Errorf("multiple top-level JSON values")
+		}
+		if len(stack) > 0 {
+			frame := &stack[len(stack)-1]
+			if frame.kind == '{' && frame.wantKey {
+				if value == json.Delim('}') {
+					stack[len(stack)-1] = jsonValidationFrame{}
+					stack = stack[:len(stack)-1]
+					finishValue()
+					continue
+				}
+				key, ok := value.(string)
+				if !ok {
+					return fmt.Errorf("invalid object key at %s", jsonValidationPath(stack))
+				}
+				if _, exists := frame.keys[key]; exists {
+					return fmt.Errorf("duplicate key %.128q at %s", key, jsonValidationPath(stack))
+				}
+				if frame.keys == nil {
+					frame.keys = make(map[string]struct{})
+				}
+				frame.keys[key] = struct{}{}
+				frame.key, frame.wantKey = key, false
+				continue
 			}
 		}
-		_, err = decoder.Token()
-		return err
-	case '[':
-		index := 0
-		for decoder.More() {
-			if err := consumeJSONValue(decoder, fmt.Sprintf("%s[%d]", path, index), nil); err != nil {
-				return err
+		if delim, ok := value.(json.Delim); ok {
+			switch delim {
+			case '{', '[':
+				stack = append(stack, jsonValidationFrame{kind: delim, wantKey: delim == '{'})
+			case ']':
+				stack[len(stack)-1] = jsonValidationFrame{}
+				stack = stack[:len(stack)-1]
+				finishValue()
+			default:
+				return fmt.Errorf("unexpected JSON delimiter")
 			}
-			index++
+		} else {
+			finishValue()
 		}
-		_, err = decoder.Token()
-		return err
-	default:
-		return nil
 	}
+}
+
+// The location is used only for errors and is bounded independently of input.
+func jsonValidationPath(stack []jsonValidationFrame) string {
+	const maxPathBytes = 1024
+	var path strings.Builder
+	path.WriteByte('$')
+	for _, frame := range stack[:len(stack)-1] {
+		part := frame.key
+		if frame.kind == '{' {
+			path.WriteByte('.')
+		} else {
+			part = fmt.Sprintf("[%d]", frame.index)
+		}
+		remaining := maxPathBytes - path.Len()
+		if len(part) >= remaining {
+			path.WriteString(part[:remaining])
+			path.WriteString("...")
+			break
+		}
+		path.WriteString(part)
+	}
+	return path.String()
 }
 
 func observeAPIFileStates(states map[string]APIFileState) map[string]APIFileState {
@@ -4695,8 +4926,16 @@ func (runtime *wsClientRuntime) connectAndListen(cfg wsClientConfig) (bool, erro
 		}
 		if msgType == websocket.TextMessage {
 			var decoded interface{}
-			if json.Unmarshal(data, &decoded) == nil {
-				params["ws_message_json"] = decoded
+			// Non-JSON text remains a supported payload. Validate syntax without
+			// materializing a tree before applying the JSON-only depth policy.
+			if json.Valid(data) {
+				if err := validateIncomingJSONDepth(data); err != nil {
+					_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.ClosePolicyViolation, err.Error()), time.Now().Add(time.Second))
+					return true, err
+				}
+				if json.Unmarshal(data, &decoded) == nil {
+					params["ws_message_json"] = decoded
+				}
 			}
 		}
 		result, err := runJavaScript(latest.scriptPath, "", params)
@@ -4873,6 +5112,10 @@ func handleMCPHTTP(c *gin.Context, snapshot *APIConfigSnapshot, endpointName str
 	c.Request.Body = io.NopCloser(bytes.NewReader(body))
 	if len(bytes.TrimSpace(body)) == 0 || bytes.HasPrefix(bytes.TrimSpace(body), []byte("[")) {
 		mcpWriteError(c, nil, -32600, "Invalid Request")
+		return
+	}
+	if err := validateIncomingJSONDepth(body); err != nil {
+		mcpWriteError(c, nil, -32600, err.Error())
 		return
 	}
 	if err := validateNoDuplicateJSONKeys(body); err != nil {
@@ -5216,6 +5459,9 @@ func oauthHookParams(c *gin.Context, snapshot *APIConfigSnapshot, endpointName s
 		c.Request.Body = http.MaxBytesReader(c.Writer, io.NopCloser(bytes.NewReader(data)), globalConfig.ReceiveLimits.httpBodyBytes())
 		contentType := c.GetHeader("Content-Type")
 		if strings.HasPrefix(contentType, "application/json") {
+			if err := validateIncomingJSONDepth(data); err != nil {
+				return nil, &oauthRequestInputError{status: http.StatusBadRequest, message: err.Error()}
+			}
 			var body interface{}
 			if json.Unmarshal(data, &body) != nil {
 				return nil, &oauthRequestInputError{status: http.StatusBadRequest, message: "invalid JSON data"}
@@ -5586,6 +5832,9 @@ func handleMCPStdioMessage(snapshot *APIConfigSnapshot, mcp EndpointConfig, stat
 
 func decodeMCPStdioRequest(message []byte) (mcpRPCRequest, int, string) {
 	trimmed := bytes.TrimSpace(message)
+	if err := validateIncomingJSONDepth(trimmed); err != nil {
+		return mcpRPCRequest{}, -32600, err.Error()
+	}
 	if len(trimmed) == 0 || !json.Valid(trimmed) {
 		return mcpRPCRequest{}, -32700, "Parse error"
 	}

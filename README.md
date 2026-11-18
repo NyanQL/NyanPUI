@@ -124,7 +124,24 @@ CLI オプションと環境変数には絶対パス、または NyanPUI を起�
 
 従来の `nyanGetFile` / `nyanSaveFile` / `nyanDeleteFile` は実行ファイルのあるディレクトリ、`nyanReadFileB64` はカレントディレクトリを相対パスの基準としていました。最上位の API 定義ファイルと異なる場所を基準にしていたスクリプトは、同じファイルを指すよう相対パスを調整するか、絶対パスを指定してください。
 
+### 設定内のパスに環境変数を使う
+
+次のファイル・ディレクトリのパスでは、`$変数名` または `${変数名}` を起動元の環境変数の値に置き換えます。
+
+| 設定ファイル | 対応項目 |
+| --- | --- |
+| `api.json` | `script`、`html`、`paramCheck`（互換名 `paramcheck`・`check` を含む）、`outCheck`（`outcheck` を含む）、public / include の `path` |
+| `config.json` | `certPath`、`keyPath`、`javascript_include` の各要素、`log.Filename`、`oauth_state_directory` |
+
+たとえば起動前に `export APP_DIRECTORY="/opt/myapp"` と設定し、API定義に `"paramCheck": "${APP_DIRECTORY}/checks/permission.js"` と書くと、`/opt/myapp/checks/permission.js` を使います。展開は設定の読み込み時に一度だけ行い、値に含まれる別の `$変数名` を再展開しません。展開後の相対パスは、その項目を書いたJSONファイルのディレクトリを基準にします。
+
+未設定の変数と空の変数は、どちらも空文字列に置き換わります。`paramCheck`・`outCheck`（互換名も同様）は、省略した場合だけチェックなしとして扱います。指定した値が `null`・空文字列・空白のみの場合や、環境変数の展開後に空になる場合は設定エラーです。チェックを使わない場合は項目を削除してください。従来、空文字列・`null`・空の環境変数でチェックを無効化していた設定は修正が必要です。正式名に有効なパスがあっても、併記した互換名に空値があれば拒否します。数値・真偽値・配列・オブジェクトもパスとしては受け付けません。起動時の設定エラーは起動を中止し、ホットリロード時のエラーは直前の正常な設定を維持します。`${APP_DIRECTORY}/checks/permission.js` の変数部分だけが空なら、結果は `/checks/permission.js` であり、パス全体は空になりません。チェック実行時に対象ファイルが存在しなければエラーになります。
+
+JSON全体を置き換える機能ではありません。説明文、パス以外の値、JavaScriptのファイル操作関数に渡す文字列は対象外です。WebSocketの `connectURL` は従来の `"env:変数名"` を使用します。`.env` は自動では読み込みません。起動済みプロセスに外部からの `export` の変更は反映されないため、環境変数の変更には再起動が必要です。
+
 ### config.json
+
+通常のHTTP/HTTPS起動では、`certPath`・`keyPath` は環境変数の展開後の値で判定します。両方を省略するか両方が空文字列ならHTTP、両方にファイルパスがあればHTTPSを使用します。片方だけにパスがある場合、または指定ファイルが存在しない・通常ファイルでない場合は起動エラーです。証明書・秘密鍵の内容が不正な場合もHTTPS起動時にエラーとなり、HTTPへ切り替えません。従来、片方だけ指定してHTTPで起動していた設定は、HTTPを使うなら両方を省略または空に、HTTPSを使うなら両方を正しく指定してください。
 
 以下はTLSとテンプレートライブラリを使う設定例です。証明書のパスは実在するファイルへ置き換えてください。HTTPでの最初の確認には、certPath/keyPathを空文字にした[最小起動例](#quickstart)を使います。
 
@@ -216,7 +233,8 @@ API本体のJS、`paramCheck` / `outCheck` のJS、HTMLは引き続き実行ご�
 ```json
 "receiveLimits": {
   "httpBodyBytes": "20MB",
-  "webSocketMessageBytes": "20MB"
+  "webSocketMessageBytes": "20MB",
+  "maxJSONDepth": 64
 }
 ```
 
@@ -230,6 +248,18 @@ API本体のJS、`paramCheck` / `outCheck` のJS、HTMLは引き続き実行ご�
 MCPのHTTP endpointでは、本文の読み取り前にOrigin検証・レート制限・同時実行制限を適用します。OAuth endpointでもOrigin検証は本文の読み取り前に行います。MCPの `verifyAccess` による認証は、本文を解析して `tools/call` で呼び出すToolを特定した後に実行します。JavaScriptの `paramCheck` は受信サイズの検証と必要な本文解析の後に実行します。許可されたOriginへの413応答にもCORSヘッダーを付けます。上限超過時は残りの本文を待たずに応答し、HTTP/1接続は再利用しません。
 
 単位は `B`・`KB`・`MB`・`GB`（`KiB`・`MiB`・`GiB` も可）で、大文字・小文字は区別しません。既定値との整合のため1024倍で換算します（`1MB = 1,048,576` バイト、`1GB = 1,073,741,824` バイト）。前後および数値と単位の間の空白は許可し、単位なしの文字列はバイト数として扱います。負数・小数・不明な単位・空文字列・換算後にint64の範囲外となる値は設定エラーです。0は無制限にはなりません。変更の反映にはサービスの再起動が必要です。この設定はURL・HTTPヘッダー・HTTPクライアントの取得応答・出力本文・MCPのstdioメッセージには適用しません。MCP/OAuthのHTTP本文の従来の固定1 MiB上限はこの設定へ置き換わり、出力・state等の既存上限は維持します。
+
+### 受信JSONの深さの上限
+
+`receiveLimits.maxJSONDepth` は受信JSONのオブジェクト・配列の最大深さです。`receiveLimits` または項目自体の省略・`0`・`null` は64階層を意味します。正の整数を指定するとその値を使い、`256` を超える `512`・`1024` 等も指定できます。負数・小数・文字列・真偽値・int64の範囲外の値は設定エラーとして起動を停止します。無制限にする指定はありません。反映には再起動が必要です。指定値を大きくしても、JSONパーサー自体の制約や受信サイズの上限は維持されます。
+
+最も外側のオブジェクト・配列を1階層と数えます。`{"name":"neko"}` は1、`{"user":{"name":"neko"}}` は2、`{"users":[{"name":"neko"}]}` は3階層です。兄弟要素の数や、文字列内の `{`・`[` は深さを増やしません。JSON-RPC/MCPは `params`・`arguments` を含む受信メッセージ全体で数えます。
+
+通常HTTP API・public API等で解析するJSON本文、JSON-RPC、MCP HTTP、OAuth、WebSocket受信、およびMCP stdioに適用します。`ws_client` はJSONとして成立するテキストに適用し、非JSONテキストとバイナリは従来どおり扱います。通常フォームの文字列・添付ファイル、ローカルの `config.json`・`api.json`、HTTPクライアントの取得応答、出力JSONには適用しません。JavaScriptが文字列を独自にJSON解析する処理もこの設定の対象外です。
+
+上限と同じ深さは受理し、超える入力はオブジェクトへの変換前に拒否します。通常HTTP API・OAuthはHTTP 400、JSON-RPC/MCP HTTPはHTTP 200内のJSON-RPCエラー `-32600`（`id: null`）、MCP stdioは同じエラーを返して次のメッセージを待ちます。WebSocketはclose code 1008で切断します。`ws_client` の切断後は既存の再接続処理に従います。エラーには `JSON nesting depth exceeds limit 64` のように上限を示し、入力本文を含めません。対象入力を使うチェック・本体・Toolは実行しませんが、WebSocket接続時など受信前に完了したチェックはそのままです。
+
+設定を追加しなくても既定の64階層が適用されるため、従来65階層以上の入力を扱っている場合は値を引き上げてください。JSONの重複キー検査は維持し、検査位置のパス文字列はエラー発生時だけ長さを制限して生成します。
 
 ### api.json のホットリロード
 
@@ -278,6 +308,12 @@ Nyan8・NyanQLと同じく、全リクエストのURL・ステータス・処理
 ## API 定義ファイル (api.json)
 
 各キーがエンドポイント名になります。
+
+API名と設定項目名は大文字・小文字を区別します。例えば `Item` と `item` は別のAPIで、`/Item` と `/item`、`?api=Item` と `?api=item`、JSON-RPCのmethodもそれぞれ対応するAPIを参照します。includeのマウント名・子API名も同じです。
+
+設定項目は記載どおりの表記を使ってください。`paramCheck` と `ParamCheck`、`script` と `Script` は別のキーで、後者をチェックやスクリプトの設定として認識しません。明示的な互換名 `paramcheck`・`check`・`outcheck` は引き続き使えます。`trigger` 内の `type`・`value`、`rateLimit` 内の `requests`・`window` も完全一致で読み込みます。通常APIの未知の項目は無視しますが、MCP・OAuth・includeでの未知の項目を拒否する規則は維持します。
+
+従来、GoのJSONデコードによって `ParamCheck`・`Script` などの表記も受理していました。この表記に依存する設定は、更新前に正式な表記へ修正してください。特に `ParamCheck`・`OutCheck` だけを指定した設定では、更新後にチェックが実行されなくなります。`Type` も `type` として認識しないため、例えば `"Type":"schedule"` と `script` を指定した定義は、種別省略の通常APIとしてHTTPから呼び出せるようになります。API名のURL照合は従来から大文字・小文字を区別しており、この変更で同一視することはありません。この規則は `api.json` とinclude先のAPI定義に適用します。
 
 ```json
 {
@@ -941,7 +977,7 @@ NyanPUIは、信頼できる管理者が用意したAPI定義とJavaScriptを実
 
 ## ビルド
 
-ビルドには [go.mod](go.mod) に記載されたGoバージョン（現時点では1.26.9）を使用し、リポジトリのルートで実行してください。macOSで外部リンカを使う場合はXcode Command Line Toolsも必要です。
+ビルドには [go.mod](go.mod) に記載されたGoバージョン（現時点では1.27.4）を使用し、リポジトリのルートで実行してください。macOSで外部リンカを使う場合はXcode Command Line Toolsも必要です。
 
 ### macOS
 
@@ -1522,7 +1558,7 @@ const data = result.structuredContent;
 
 ### 検証・互換性
 
-公式 [Go SDK v1.7.0](https://github.com/modelcontextprotocol/go-sdk/tree/v1.7.0) を固定依存に追加しています（SDKの最小Goは1.25、製品は既存どおりGo 1.26.9）。SDKの対応版全てをこの製品で許可するわけではありません。
+公式 [Go SDK v1.7.0](https://github.com/modelcontextprotocol/go-sdk/tree/v1.7.0) を固定依存に追加しています（SDKの最小Goは1.25、製品はGo 1.27.4）。SDKの対応版全てをこの製品で許可するわけではありません。
 
 2026-07-28は `server/discover` と要求メタデータ、2025-06-18はSDKによる旧版 `initialize` → `notifications/initialized` を使います。交渉版が接続設定の許可版でなければ `PROTOCOL_VERSION` でtools/call前に停止します。SDKが先に選んだ未許可版から、独自の再交渉・暗黙ダウングレードはしません。
 
