@@ -28,6 +28,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/dop251/goja"
@@ -258,6 +259,112 @@ func TestEndpointConfigAcceptsLowercaseOutcheck(t *testing.T) {
 	}
 	if got, want := config.OutCheck, "./javascript/outcheck.js"; got != want {
 		t.Fatalf("OutCheck = %q, want %q", got, want)
+	}
+}
+
+func TestAPIConfigFieldNamesAreCaseSensitive(t *testing.T) {
+	t.Setenv("NYAN_TEST_EMPTY_CASE_CHECK", "")
+	for _, input := range []string{
+		`{"Type":"public","Script":"wrong.js","HTML":"wrong.html","Path":"wrong","ParamCheck":"wrong.js","OutCheck":"wrong.js","ConnectURL":"ws://wrong","Push":"wrong","Trigger":{"type":"cron","value":"* * * * *"}}`,
+		`{"PARAMCHECK":"${NYAN_TEST_EMPTY_CASE_CHECK}","OUTCHECK":null,"CHECK":42,"SCRIPT":{}}`,
+	} {
+		var cfg EndpointConfig
+		if err := json.Unmarshal([]byte(input), &cfg); err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Type != "" || cfg.Script != "" || cfg.HTML != "" || cfg.Path != "" || cfg.ParamCheck != "" || cfg.OutCheck != "" || cfg.ConnectURL != "" || cfg.Push != "" || cfg.Trigger != (TriggerConfig{}) {
+			t.Fatalf("unknown casing became an API setting: %+v", cfg)
+		}
+	}
+	// Different casing must neither override an exact key nor act as an alias,
+	// regardless of the order of the JSON members.
+	for _, input := range []string{
+		`{"script":"good.js","Script":"wrong.js","paramCheck":"guard.js","ParamCheck":"wrong.js","outCheck":"out.js","OutCheck":"wrong.js"}`,
+		`{"Script":"wrong.js","script":"good.js","ParamCheck":"wrong.js","paramCheck":"guard.js","OutCheck":"wrong.js","outCheck":"out.js"}`,
+		`{"script":"good.js","paramcheck":"guard.js","PARAMCHECK":"wrong.js","outcheck":"out.js","OUTCHECK":"wrong.js"}`,
+		`{"script":"good.js","check":"guard.js","CHECK":"wrong.js","outcheck":"out.js"}`,
+	} {
+		var cfg EndpointConfig
+		if err := json.Unmarshal([]byte(input), &cfg); err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Script != "good.js" || cfg.ParamCheck != "guard.js" || cfg.OutCheck != "out.js" {
+			t.Fatalf("exact fields or aliases changed: %+v", cfg)
+		}
+	}
+	var cfg EndpointConfig
+	if err := json.Unmarshal([]byte(`{"trigger":{"type":"cron","Type":"wrong","value":"* * * * *","Value":"wrong"},"rateLimit":{"requests":3,"Requests":99,"window":"1s","Window":"wrong"},"annotations":{"Title":"upper","title":"lower"}}`), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Trigger != (TriggerConfig{Type: "cron", Value: "* * * * *"}) || cfg.RateLimit == nil || *cfg.RateLimit != (MCPRateLimit{Requests: 3, Window: "1s"}) {
+		t.Fatalf("nested configuration accepted wrong casing: %+v", cfg)
+	}
+	if cfg.Annotations["Title"] != "upper" || cfg.Annotations["title"] != "lower" {
+		t.Fatalf("application map keys changed: %+v", cfg.Annotations)
+	}
+}
+
+func TestAPIConfigCaseSensitiveGraphAndRoutes(t *testing.T) {
+	dir := t.TempDir()
+	root := filepath.Join(dir, "api.json")
+	writeTestFile(t, filepath.Join(dir, "upper.js"), `"upper";`)
+	writeTestFile(t, filepath.Join(dir, "lower.js"), `"lower";`)
+	writeTestFile(t, filepath.Join(dir, "guard.js"), `({success:false,status:403,result:"blocked"});`)
+	writeTestFile(t, filepath.Join(dir, "child.json"), `{
+		"Item":{"script":"upper.js","paramCheck":"guard.js","ParamCheck":"missing.js"},
+		"item":{"script":"lower.js","ParamCheck":"missing.js"}
+	}`)
+	writeTestFile(t, root, `{
+		"mount":{"type":"include","path":"child.json"},
+		"plain":{"Type":"include","script":"upper.js","path":"missing.json"}
+	}`)
+	loaded, err := readAPIConfigGraph(root, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(loaded.Snapshot.Config) != 3 || loaded.Snapshot.Config["plain"].Type != "" {
+		t.Fatalf("wrong include dispatch: %+v", loaded.Snapshot.Config)
+	}
+	router := newRequestRegressionRouter(t, loaded.Snapshot.Config)
+	router.GET("/", func(c *gin.Context) {
+		if !handleAPIRequestOrWebSocket(c, c.Query("api")) {
+			c.Status(http.StatusNotFound)
+		}
+	})
+	for _, tc := range []struct {
+		path   string
+		status int
+		body   string
+	}{
+		{"/mount/Item", 403, "blocked"},
+		{"/mount/item", 200, "lower"},
+		{"/mount/ITEM", 404, ""},
+		{"/Mount/item", 404, ""},
+		{"/?api=mount/Item", 403, "blocked"},
+		{"/?api=mount/item", 200, "lower"},
+		{"/?api=mount/ITEM", 404, ""},
+		{"/plain", 200, "upper"},
+	} {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		if rec.Code != tc.status || !strings.Contains(rec.Body.String(), tc.body) {
+			t.Fatalf("%s: status=%d body=%q", tc.path, rec.Code, rec.Body.String())
+		}
+	}
+	for _, name := range []string{"mount/Item", "mount/item", "mount/ITEM"} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/nyan-rpc", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"`+name+`","params":{}}`))
+		req.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(rec, req)
+		want := "lower"
+		if name == "mount/Item" {
+			want = "blocked"
+		} else if name == "mount/ITEM" {
+			want = "Method not found"
+		}
+		if rec.Code != 200 || !strings.Contains(rec.Body.String(), want) {
+			t.Fatalf("RPC %s: status=%d body=%q", name, rec.Code, rec.Body.String())
+		}
 	}
 }
 
@@ -4448,22 +4555,37 @@ func TestHTTPProcessLogging(t *testing.T) {
 
 func TestStartupLoggingFailuresStayOffStdout(t *testing.T) {
 	for _, tc := range []struct {
-		name, config, event string
+		name, config, event, reason string
+		args                        []string
 	}{
-		{"missing_config", "", "startup_options_failed"},
-		{"invalid_json", `{"log":`, "config_load_failed"},
-		{"invalid_level", `{"log":{"Level":"verbose"}}`, "log_level_invalid"},
+		{name: "missing_config", event: "startup_options_failed"},
+		{name: "config_directory", event: "startup_options_failed", reason: "path is a directory"},
+		{name: "missing_api", config: `{"log":{"Level":"debug"}}`, event: "startup_options_failed"},
+		{name: "invalid_json", config: `{"name":"private-config-value","log":`, event: "config_load_failed", reason: "invalid JSON"},
+		{name: "invalid_type", config: `{"Port":"private-config-value"}`, event: "config_load_failed", reason: "invalid configuration type"},
+		{name: "invalid_duration", config: `{"httpTimeouts":{"readTimeout":"private-config-value"}}`, event: "config_load_failed", reason: "httpTimeouts requires a non-negative duration such as 30s or 20m"},
+		{name: "invalid_level", config: `{"log":{"Level":"private-config-value"}}`, event: "log_level_invalid", reason: "log.Level must be debug, info, warn, or error"},
+		{name: "unknown_flag", config: `{}`, event: "startup_options_failed", reason: "invalid startup options", args: []string{"--private-argument=value"}},
+		{name: "positional_argument", config: `{}`, event: "startup_options_failed", reason: "invalid startup options", args: []string{"private-argument"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			configPath, apiPath := filepath.Join(dir, "config.json"), filepath.Join(dir, "api.json")
-			writeLoggingFile(t, apiPath, `{}`)
+			if tc.name != "missing_api" {
+				writeLoggingFile(t, apiPath, `{}`)
+			}
+			if tc.name == "config_directory" {
+				if err := os.Mkdir(configPath, 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if tc.config != "" {
 				writeLoggingFile(t, configPath, tc.config)
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
-			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestMCPStdioLoggingHelper$", "--", "--config", configPath, "--api", apiPath)
+			args := append([]string{"-test.run=^TestMCPStdioLoggingHelper$", "--", "--config", configPath, "--api", apiPath}, tc.args...)
+			cmd := exec.CommandContext(ctx, os.Args[0], args...)
 			cmd.Env = append(os.Environ(), "NYANPUI_TEST_STDIO_LOGGING_CHILD=1")
 			var stdout, stderr bytes.Buffer
 			cmd.Stdout, cmd.Stderr = &stdout, &stderr
@@ -4478,6 +4600,28 @@ func TestStartupLoggingFailuresStayOffStdout(t *testing.T) {
 			record := decodeLogObject(t, bytes.TrimSpace(stderr.Bytes()))
 			if record["level"] != "ERROR" || record["msg"] != tc.event {
 				t.Fatalf("unexpected startup error: %#v; want event %q", record, tc.event)
+			}
+			reason, _ := record["reason"].(string)
+			if reason == "" || !strings.Contains(reason, tc.reason) {
+				t.Fatalf("missing startup reason %q: %#v", tc.reason, record)
+			}
+			if len(tc.args) == 0 {
+				wantFile := configPath
+				if tc.name == "missing_api" {
+					wantFile = apiPath
+				}
+				if record["file"] != wantFile {
+					t.Fatalf("missing failing file %q: %#v", wantFile, record)
+				}
+			}
+			if (tc.name == "invalid_json" || tc.name == "invalid_type") && record["offset"] == nil {
+				t.Fatalf("missing JSON error location: %#v", record)
+			}
+			if tc.name == "invalid_type" && (record["field"] != "Port" || record["expected_type"] != "int") {
+				t.Fatalf("missing field/type diagnostic: %#v", record)
+			}
+			if strings.Contains(stderr.String(), "private-") || record["error_detail"] != nil {
+				t.Fatalf("startup log exposed configuration or arguments: %s", stderr.String())
 			}
 		})
 	}
@@ -7831,6 +7975,299 @@ func TestMCPReferencedInputSchemaAcrossTransports(t *testing.T) {
 	}
 }
 
+func TestJSONDepthConfiguration(t *testing.T) {
+	for _, tc := range []struct {
+		input string
+		want  int64
+		bad   bool
+	}{
+		{`{}`, 64, false}, {`{"receiveLimits":null}`, 64, false},
+		{`{"receiveLimits":{}}`, 64, false},
+		{`{"receiveLimits":{"maxJSONDepth":null}}`, 64, false},
+		{`{"receiveLimits":{"maxJSONDepth":0}}`, 64, false},
+		{`{"receiveLimits":{"maxJSONDepth":1}}`, 1, false},
+		{`{"receiveLimits":{"maxJSONDepth":256}}`, 256, false},
+		{`{"receiveLimits":{"maxJSONDepth":257}}`, 257, false},
+		{`{"receiveLimits":{"maxJSONDepth":512}}`, 512, false},
+		{`{"receiveLimits":{"maxJSONDepth":1024}}`, 1024, false},
+		{`{"receiveLimits":{"maxJSONDepth":9223372036854775807}}`, 9223372036854775807, false},
+		{`{"receiveLimits":{"maxJSONDepth":-1}}`, 0, true},
+		{`{"receiveLimits":{"maxJSONDepth":1.5}}`, 0, true},
+		{`{"receiveLimits":{"maxJSONDepth":"512"}}`, 0, true},
+		{`{"receiveLimits":{"maxJSONDepth":true}}`, 0, true},
+		{`{"receiveLimits":{"maxJSONDepth":[]}}`, 0, true},
+		{`{"receiveLimits":{"maxJSONDepth":9223372036854775808}}`, 0, true},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			var cfg Config
+			err := json.Unmarshal([]byte(tc.input), &cfg)
+			if tc.bad {
+				if err == nil || !strings.Contains(err.Error(), "receiveLimits.maxJSONDepth") {
+					t.Fatalf("missing actionable configuration error: %v", err)
+				}
+				return
+			}
+			if err != nil || cfg.ReceiveLimits.maxJSONDepth() != tc.want {
+				t.Fatalf("depth=%d want=%d err=%v", cfg.ReceiveLimits.maxJSONDepth(), tc.want, err)
+			}
+		})
+	}
+}
+
+func nestedJSONForDepth(depth int) string {
+	return strings.Repeat(`{"data":`, depth) + `0` + strings.Repeat("}", depth)
+}
+
+func TestIncomingJSONDepth(t *testing.T) {
+	old := globalConfig.ReceiveLimits
+	t.Cleanup(func() { globalConfig.ReceiveLimits = old })
+	for _, tc := range []struct {
+		name, input string
+		limit       int64
+		bad         bool
+	}{
+		{"scalar", `0`, 1, false}, {"empty object", `{}`, 1, false}, {"empty array", `[]`, 1, false},
+		{"siblings", `{"a":{},"b":{}}`, 2, false},
+		{"mixed exact", `{"users":[{"name":"neko"}]}`, 3, false},
+		{"mixed over", `{"users":[{"name":"neko"}]}`, 2, true},
+		{"escaped text", `{"text":"\\\"{[\\\\[]}]\"","data":"\u007b"}`, 1, false},
+		{"default exact", nestedJSONForDepth(64), 0, false},
+		{"default over", nestedJSONForDepth(65), 0, true},
+		{"raised exact", nestedJSONForDepth(512), 512, false},
+		{"raised over", nestedJSONForDepth(513), 512, true},
+		{"raised 1024", nestedJSONForDepth(1024), 1024, false},
+		{"deep array", strings.Repeat("[", 513) + "0" + strings.Repeat("]", 513), 512, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if !json.Valid([]byte(tc.input)) {
+				t.Fatal("invalid test JSON")
+			}
+			globalConfig.ReceiveLimits.MaxJSONDepth = tc.limit
+			err := validateIncomingJSONDepth([]byte(tc.input))
+			if (err != nil) != tc.bad {
+				t.Fatalf("depth validation: %v", err)
+			}
+			if tc.bad && err.Error() != fmt.Sprintf("JSON nesting depth exceeds limit %d", globalConfig.ReceiveLimits.maxJSONDepth()) {
+				t.Fatalf("unexpected diagnostic: %v", err)
+			}
+		})
+	}
+}
+
+func TestJSONDuplicateValidation(t *testing.T) {
+	for _, tc := range []struct {
+		input, message string
+	}{
+		{`null`, ""}, {`[]`, ""}, {`{}`, ""}, {`[1,{"a":[]},null,true]`, ""},
+		{`{"a":{"x":1},"b":{"x":2}}`, ""},
+		{`{"a":1,"a":2}`, `duplicate key "a" at $`},
+		{`{"a":[0,{"b":1,"b":2}]}`, `duplicate key "b" at $.a[1]`},
+		{`{"a":1,"\u0061":2}`, `duplicate key "a" at $`},
+		{`{} {}`, "multiple top-level JSON values"},
+		{`{"a":`, "error"}, {`[`, "error"}, {`[1,]`, "error"}, {`}`, "error"}, {``, "error"},
+		{`{]`, "error"}, {`[}`, "error"}, {`{"a":}`, "error"}, {`[1 2]`, "error"},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			err := validateNoDuplicateJSONKeys([]byte(tc.input))
+			if tc.message == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || (tc.message != "error" && err.Error() != tc.message) {
+				t.Fatalf("error=%v want=%s", err, tc.message)
+			}
+		})
+	}
+	// Exercise the original amplification input without an incoming depth cap:
+	// local documents and explicitly raised limits must also remain inexpensive.
+	key := strings.Repeat("x", 256)
+	prefix, suffix := strings.Repeat(`{"`+key+`":`, 512), strings.Repeat("}", 512)
+	body := []byte(prefix + `0` + suffix)
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	err := validateNoDuplicateJSONKeys(body)
+	runtime.ReadMemStats(&after)
+	allocated := after.TotalAlloc - before.TotalAlloc
+	if err != nil || allocated > 8<<20 {
+		t.Fatalf("duplicate validation allocated %d bytes for %d-byte input: %v", allocated, len(body), err)
+	}
+	t.Logf("input=%d bytes allocated=%d bytes", len(body), allocated)
+	err = validateNoDuplicateJSONKeys([]byte(prefix + `{"duplicate":1,"duplicate":2}` + suffix))
+	if err == nil || len(err.Error()) > 1200 || !strings.Contains(err.Error(), "duplicate key") {
+		t.Fatalf("unbounded or missing duplicate diagnostic: %v", err)
+	}
+}
+
+func TestJSONDepthRequestTransports(t *testing.T) {
+	for _, transport := range []string{"http", "rpc", "mcp", "oauth", "stdio"} {
+		for _, tc := range []struct {
+			name  string
+			limit int64
+			depth int
+			bad   bool
+		}{
+			{"default exact", 0, 64, false}, {"default over", 0, 65, true},
+			{"raised exact", 512, 512, false}, {"raised over", 512, 513, true},
+		} {
+			t.Run(transport+"/"+tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				checkMarker, scriptMarker, verifyMarker := filepath.Join(dir, "check"), filepath.Join(dir, "script"), filepath.Join(dir, "verify")
+				check := writeFixtureFile(t, fmt.Sprintf(`nyanSaveFile(%q,"ran"); ({success:true,status:200,result:null});`, checkMarker))
+				script := writeFixtureFile(t, fmt.Sprintf(`nyanSaveFile(%q,"ran"); ({status:200,body:{ok:true}});`, scriptMarker))
+				verify := writeFixtureFile(t, fmt.Sprintf(`nyanSaveFile(%q,"ran"); ({authenticated:true,principal:{id:"test"}});`, verifyMarker))
+				config := APIConfig{"tool": {Script: script, ParamCheck: check}, "verify": {Script: verify}, "mcp": {
+					Type: apiTypeMCP, Transport: "streamable_http", ProtocolVersions: []string{mcpProtocol20251125}, Tools: []MCPToolConfig{{Name: "tool", API: "tool"}},
+				}}
+				completeTestOAuthConfiguration(t, config)
+				config["register"] = EndpointConfig{Script: script, ParamCheck: check}
+				router := newRequestRegressionRouter(t, config)
+				globalConfig.ReceiveLimits.MaxJSONDepth = tc.limit
+				body, path := nestedJSONForDepth(tc.depth), "/tool"
+				if transport == "rpc" {
+					path = "/nyan-rpc"
+					body = `{"jsonrpc":"2.0","id":1,"method":"tool","params":` + nestedJSONForDepth(tc.depth-1) + `}`
+				} else if transport == "mcp" || transport == "stdio" {
+					path = "/mcp"
+					body = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"tool","arguments":` + nestedJSONForDepth(tc.depth-2) + `}}`
+				} else if transport == "oauth" {
+					path = "/register"
+				}
+				var output []byte
+				status := 200
+				if transport == "stdio" {
+					state := mcpStdioReady
+					mcp := config["mcp"]
+					mcp.Transport = "stdio"
+					response := handleMCPStdioMessage(currentAPISnapshot(), mcp, &state, []byte(body))
+					output, _ = json.Marshal(response.Payload)
+					if !response.Respond || state != mcpStdioReady {
+						t.Fatal("stdio state changed")
+					}
+					if tc.bad {
+						next := handleMCPStdioMessage(currentAPISnapshot(), mcp, &state, []byte(`{"jsonrpc":"2.0","id":2,"method":"ping"}`))
+						encoded, _ := json.Marshal(next.Payload)
+						if !bytes.Contains(encoded, []byte(`"result"`)) {
+							t.Fatalf("next message failed: %s", encoded)
+						}
+					}
+				} else {
+					req := httptest.NewRequest("POST", "https://example.test"+path, strings.NewReader(body))
+					req.Header.Set("Content-Type", "application/json")
+					req.Header.Set("Accept", "application/json, text/event-stream")
+					req.Header.Set("MCP-Protocol-Version", mcpProtocol20251125)
+					rec := httptest.NewRecorder()
+					router.ServeHTTP(rec, req)
+					status, output = rec.Code, rec.Body.Bytes()
+				}
+				if tc.bad {
+					wantStatus := 200
+					if transport == "http" || transport == "oauth" {
+						wantStatus = 400
+					}
+					if status != wantStatus || !bytes.Contains(output, []byte("JSON nesting depth exceeds limit")) {
+						t.Fatalf("status=%d body=%s", status, output)
+					}
+					if wantStatus == 200 && (!bytes.Contains(output, []byte(`"code":-32600`)) || !bytes.Contains(output, []byte(`"id":null`))) {
+						t.Fatalf("wrong RPC error: %s", output)
+					}
+				} else if status != 200 || !bytes.Contains(output, []byte(`"ok":true`)) {
+					t.Fatalf("status=%d body=%s", status, output)
+				}
+				assertJSONRPCExecutionMarker(t, checkMarker, !tc.bad)
+				assertJSONRPCExecutionMarker(t, scriptMarker, !tc.bad)
+				assertJSONRPCExecutionMarker(t, verifyMarker, !tc.bad && transport == "mcp")
+			})
+		}
+	}
+}
+
+func TestJSONDepthWebSocket(t *testing.T) {
+	router := newRequestRegressionRouter(t, APIConfig{"channel": {}})
+	globalConfig.ReceiveLimits.MaxJSONDepth = 1
+	server := httptest.NewServer(router)
+	defer server.Close()
+	for _, body := range []string{`{"text":"{[\\\"]}"}`, `{"data":{}}`} {
+		conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/channel", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+		if err := conn.WriteMessage(websocket.TextMessage, []byte(body)); err != nil {
+			t.Fatal(err)
+		}
+		_, response, err := conn.ReadMessage()
+		conn.Close()
+		if strings.Contains(body, "data") {
+			if !websocket.IsCloseError(err, websocket.ClosePolicyViolation) {
+				t.Fatalf("expected close 1008: %v", err)
+			}
+		} else if err != nil || string(response) != body {
+			t.Fatalf("message changed: %s %v", response, err)
+		}
+	}
+}
+
+func TestJSONDepthWSClient(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		kind       int
+		limit      int64
+		bad        bool
+	}{
+		{"default exact", nestedJSONForDepth(64), websocket.TextMessage, 0, false},
+		{"default over", nestedJSONForDepth(65), websocket.TextMessage, 0, true},
+		{"raised exact", nestedJSONForDepth(512), websocket.TextMessage, 512, false},
+		{"raised over", nestedJSONForDepth(513), websocket.TextMessage, 512, true},
+		{"plain text", "plain text " + strings.Repeat("[", 65), websocket.TextMessage, 0, false},
+		{"binary", nestedJSONForDepth(65), websocket.BinaryMessage, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			newRequestRegressionRouter(t, APIConfig{})
+			globalConfig.ReceiveLimits.MaxJSONDepth = tc.limit
+			marker := filepath.Join(t.TempDir(), "script")
+			script := writeFixtureFile(t, fmt.Sprintf(`nyanSaveFile(%q,"ran"); "ack";`, marker))
+			closed := make(chan error, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, err := upgrader.Upgrade(w, r, nil)
+				if err != nil {
+					closed <- err
+					return
+				}
+				defer conn.Close()
+				_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+				if err := conn.WriteMessage(tc.kind, []byte(tc.body)); err != nil {
+					closed <- err
+					return
+				}
+				_, data, err := conn.ReadMessage()
+				if !tc.bad && (err != nil || string(data) != "ack") {
+					closed <- fmt.Errorf("ack=%q err=%v", data, err)
+					return
+				}
+				closed <- err
+			}))
+			defer server.Close()
+			cfg := wsClientConfig{name: "depth-test", scriptPath: script, connectURL: "ws" + strings.TrimPrefix(server.URL, "http")}
+			worker := newWSClientRuntime(cfg)
+			_, err := worker.connectAndListen(cfg)
+			var depthError *jsonDepthError
+			if errors.As(err, &depthError) != tc.bad {
+				t.Fatalf("unexpected client error: %v", err)
+			}
+			peerError := <-closed
+			if tc.bad {
+				if !websocket.IsCloseError(peerError, websocket.ClosePolicyViolation) {
+					t.Fatalf("expected peer close 1008: %v", peerError)
+				}
+			} else if peerError != nil {
+				t.Fatal(peerError)
+			}
+			assertJSONRPCExecutionMarker(t, marker, !tc.bad)
+		})
+	}
+}
+
 func TestReceiveLimitsConfiguration(t *testing.T) {
 	for _, tc := range []struct {
 		input    string
@@ -8585,6 +9022,2071 @@ func TestReceiveAdmissionOAuthEarlyRejectionEOF(t *testing.T) {
 				c.Writer.WriteHeaderNow()
 			})
 			assertUnreadBodyRejectionEOF(t, handler, tc.method, "/oauth", tc.headers, tc.status)
+		})
+	}
+}
+
+func TestMCPClientConfig(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "caller.js")
+	writeTestFile(t, script, "0")
+	scriptJSON, err := json.Marshal(script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	connection := fmt.Sprintf(`{"transport":"streamable_http","url":"https://mcp.example.invalid/mcp","credentialMode":"service","allowedScripts":[%s],"tools":{"echo":{"readOnly":true}},"protocolVersions":["2025-06-18"]}`, scriptJSON)
+	section := func(extra string) string {
+		return `{"connections":{"local":` + strings.TrimSuffix(connection, "}") + extra + `}}}`
+	}
+	for _, tc := range []struct {
+		name          string
+		section       string
+		decodeError   bool
+		configError   bool
+		connections   int
+		maxResultSize int
+	}{
+		{name: "omitted"},
+		{name: "null", section: `null`},
+		{name: "empty connections", section: `{"connections":{}}`},
+		{name: "defaults", section: section(""), connections: 1, maxResultSize: 8 << 20},
+		{name: "custom result limit", section: section(`,"maxResultBytes":1048576`), connections: 1, maxResultSize: 1 << 20},
+		{name: "minimum result limit", section: section(`,"maxResultBytes":256`), connections: 1, maxResultSize: 256},
+		{name: "result limit too small", section: section(`,"maxResultBytes":255`), configError: true},
+		{name: "result limit too large", section: section(`,"maxResultBytes":8388609`), configError: true},
+		{name: "negative input limit", section: section(`,"maxInputBytes":-1`), configError: true},
+		{name: "unknown section field", section: `{"connections":{},"unknown":true}`, decodeError: true},
+		{name: "unknown connection field", section: section(`,"unknown":true`), decodeError: true},
+		{name: "unknown tool policy", section: strings.Replace(section(""), `"readOnly":true`, `"readOnly":true,"unknown":true`, 1), decodeError: true},
+		{name: "missing connections", section: `{}`, decodeError: true},
+		{name: "null connections", section: `{"connections":null}`, decodeError: true},
+		{name: "wrong section type", section: `"client.json"`, decodeError: true},
+		{name: "wrong limit type", section: section(`,"maxResultBytes":"1MB"`), decodeError: true},
+		{name: "section size limit", section: `{"connections":{}` + strings.Repeat(" ", (1<<20)-18) + `}`, decodeError: false},
+		{name: "oversized section", section: `{"connections":{}` + strings.Repeat(" ", 1<<20) + `}`, decodeError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			configJSON := `{}`
+			if tc.section != "" {
+				configJSON = `{"mcpClient":` + tc.section + `}`
+			}
+			path := filepath.Join(dir, "config.json")
+			writeTestFile(t, path, configJSON)
+			cfg, err := loadConfig(path)
+			if (err != nil) != tc.decodeError {
+				t.Fatalf("loadConfig error=%v, want error=%v", err, tc.decodeError)
+			}
+			if err != nil {
+				return
+			}
+			manager, err := loadNyanMCPConfig(cfg.MCPClient)
+			if (err != nil) != tc.configError {
+				t.Fatalf("loadNyanMCPConfig error=%v, want error=%v", err, tc.configError)
+			}
+			if err != nil {
+				if !strings.Contains(err.Error(), "config.json mcpClient") {
+					t.Fatalf("error does not identify the config section: %v", err)
+				}
+				return
+			}
+			t.Cleanup(manager.cancel)
+			if len(manager.endpoints) != tc.connections {
+				t.Fatalf("connections=%d, want %d", len(manager.endpoints), tc.connections)
+			}
+			if tc.connections > 0 && manager.endpoints["local"].config.MaxResultBytes != tc.maxResultSize {
+				t.Fatalf("maxResultBytes=%d, want %d", manager.endpoints["local"].config.MaxResultBytes, tc.maxResultSize)
+			}
+		})
+	}
+}
+
+func TestMCPClientConfigStartup(t *testing.T) {
+	f := &nyanMCPFixture{result: json.RawMessage(`{"content":[],"structuredContent":{"source":"config.json"}}`)}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer startup-test-token" {
+			t.Error("MCP request is missing the configured bearer token")
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		f.serve(w, r)
+	}))
+	defer server.Close()
+	dir := t.TempDir()
+	script := filepath.Join(dir, "caller.js")
+	writeTestFile(t, script, `nyanCallMCP({connection:"local",tool:"echo"}).structuredContent;`)
+	apiPath := filepath.Join(dir, "api.json")
+	writeTestFile(t, apiPath, `{"caller":{"script":"./caller.js"},"local_mcp":{"type":"mcp","transport":"stdio","tools":["caller"]}}`)
+	connection := nyanMCPConnectionConfig{Transport: "streamable_http", URL: server.URL, AllowHTTP: true, AllowedCIDRs: []string{"127.0.0.0/8", "::1/128"}, CredentialMode: "service", AllowedScripts: []string{script}, Tools: map[string]nyanMCPToolPolicy{"echo": {ReadOnly: true}}, ProtocolVersions: []string{"2025-06-18"}, MaxResultBytes: 1 << 20}
+	connection.BearerTokenFile = filepath.Join(dir, "token")
+	writeLoggingFile(t, connection.BearerTokenFile, "startup-test-token\n")
+	for _, tc := range []struct {
+		name    string
+		enabled bool
+		invalid bool
+	}{
+		{name: "config only", enabled: true},
+		{name: "omitted stays disabled"},
+		{name: "invalid connection stops startup", enabled: true, invalid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := map[string]any{"log": map[string]any{"EnableLogging": false}}
+			c := connection
+			if tc.invalid {
+				c.MaxResultBytes = 8<<20 + 1
+			}
+			if tc.enabled {
+				config["mcpClient"] = nyanMCPConfig{Connections: map[string]nyanMCPConnectionConfig{"local": c}}
+			}
+			data, err := json.Marshal(config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			configPath := filepath.Join(dir, "config.json")
+			writeTestFile(t, configPath, string(data))
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestMCPStdioLoggingHelper$", "--", "--config", configPath, "--api", apiPath, "--mcp-server", "local_mcp")
+			cmd.Env = append(os.Environ(), "NYANPUI_TEST_STDIO_LOGGING_CHILD=1")
+			// An obsolete environment setting must neither override config.json
+			// nor cause the application to read a separate configuration file.
+			cmd.Env = append(cmd.Env, "NYAN_MCP_CONFIG="+filepath.Join(dir, "does-not-exist.json"))
+			cmd.Stdin = strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}` + "\n" + `{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}` + "\n" + `{"jsonrpc":"2.0","id":"call","method":"tools/call","params":{"name":"caller","arguments":{}}}` + "\n")
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			err = cmd.Run()
+			if ctx.Err() != nil {
+				t.Fatalf("startup timed out: %v; stderr=%s", ctx.Err(), &stderr)
+			}
+			if tc.invalid {
+				if err == nil || stdout.Len() != 0 || !strings.Contains(stderr.String(), `"msg":"mcp_client_config_failed"`) {
+					t.Fatalf("invalid configuration did not stop startup: err=%v stdout=%s stderr=%s", err, &stdout, &stderr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("startup failed: %v; stderr=%s", err, &stderr)
+			}
+			var response struct {
+				Result struct {
+					IsError           bool           `json:"isError"`
+					StructuredContent map[string]any `json:"structuredContent"`
+				} `json:"result"`
+			}
+			lines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
+			if len(lines) != 2 {
+				t.Fatalf("unexpected protocol output: %s; stderr=%s", &stdout, &stderr)
+			}
+			if err := json.Unmarshal([]byte(lines[1]), &response); err != nil {
+				t.Fatal(err)
+			}
+			if tc.enabled {
+				if response.Result.IsError || response.Result.StructuredContent["source"] != "config.json" {
+					t.Fatalf("config.json connection was not used: %s; stderr=%s", &stdout, &stderr)
+				}
+			} else if !response.Result.IsError {
+				t.Fatalf("MCP call unexpectedly succeeded without config: %s", &stdout)
+			}
+		})
+	}
+}
+
+// BEGIN shared nyanCallMCP conformance tests.
+type nyanMCPFixture struct {
+	mu        sync.Mutex
+	methods   []string
+	calls     int
+	modern    bool
+	sse       bool
+	output    any
+	result    json.RawMessage
+	delay     time.Duration
+	rpc       bool
+	status    int
+	malformed bool
+	paged     bool
+}
+
+func (f *nyanMCPFixture) response(data []byte) []byte {
+	var req struct {
+		ID     json.RawMessage `json:"id"`
+		Method string          `json:"method"`
+		Params map[string]any  `json:"params"`
+	}
+	_ = json.Unmarshal(data, &req)
+	f.mu.Lock()
+	f.methods = append(f.methods, req.Method)
+	if req.Method == "tools/call" {
+		f.calls++
+	}
+	f.mu.Unlock()
+	if len(req.ID) == 0 {
+		return nil
+	}
+	var result any
+	var rpcError any
+	switch req.Method {
+	case "server/discover":
+		if f.modern {
+			result = map[string]any{"resultType": "complete", "supportedVersions": []string{"2026-07-28"}, "capabilities": map[string]any{"tools": map[string]any{}}}
+		} else {
+			rpcError = map[string]any{"code": -32601, "message": "legacy"}
+		}
+	case "initialize":
+		result = map[string]any{"protocolVersion": "2025-06-18", "capabilities": map[string]any{"tools": map[string]any{}}, "serverInfo": map[string]any{"name": "fixture", "version": "1"}}
+	case "tools/list":
+		tool := map[string]any{"name": "echo", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{"n": map[string]any{"type": "integer"}}, "additionalProperties": false}}
+		if f.output != nil {
+			tool["outputSchema"] = f.output
+		}
+		if f.paged && req.Params["cursor"] == nil {
+			result = map[string]any{"tools": []any{}, "nextCursor": "second"}
+		} else {
+			result = map[string]any{"tools": []any{tool}}
+		}
+	case "tools/call":
+		if f.rpc {
+			rpcError = map[string]any{"code": -32602, "message": "SERVER_SECRET_DO_NOT_LEAK"}
+		} else {
+			result = f.result
+		}
+	default:
+		rpcError = map[string]any{"code": -32601, "message": "unknown"}
+	}
+	response := map[string]any{"jsonrpc": "2.0", "id": req.ID}
+	if rpcError != nil {
+		response["error"] = rpcError
+	} else {
+		response["result"] = result
+	}
+	out, _ := json.Marshal(response)
+	return out
+}
+func (f *nyanMCPFixture) serve(w http.ResponseWriter, r *http.Request) {
+	if r.Method == "DELETE" {
+		w.WriteHeader(204)
+		return
+	}
+	data, _ := io.ReadAll(r.Body)
+	var req struct {
+		Method string `json:"method"`
+	}
+	_ = json.Unmarshal(data, &req)
+	response := f.response(data)
+	if req.Method == "tools/call" {
+		if f.delay > 0 {
+			select {
+			case <-time.After(f.delay):
+			case <-r.Context().Done():
+				return
+			}
+		}
+		if f.status != 0 {
+			w.WriteHeader(f.status)
+			if f.rpc {
+				_, _ = w.Write(response)
+			} else {
+				_, _ = w.Write([]byte("SERVER_SECRET_DO_NOT_LEAK"))
+			}
+			return
+		}
+		if f.malformed {
+			response = []byte("not JSON")
+		}
+	}
+	if len(response) == 0 {
+		w.WriteHeader(202)
+		return
+	}
+	if f.sse && req.Method == "tools/call" {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintf(w, "event: message\ndata: %s\n\n", response)
+	} else {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(response)
+	}
+}
+func nyanMCPTestManager(t *testing.T, f *nyanMCPFixture) (*nyanMCPManager, string) {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(f.serve))
+	t.Cleanup(server.Close)
+	script := filepath.Join(t.TempDir(), "caller.js")
+	if err := os.WriteFile(script, []byte("0"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := nyanMCPConfig{Connections: map[string]nyanMCPConnectionConfig{"local": {Transport: "streamable_http", URL: server.URL, AllowHTTP: true, AllowedCIDRs: []string{"127.0.0.0/8", "::1/128"}, CredentialMode: "service", AllowedScripts: []string{script}, Tools: map[string]nyanMCPToolPolicy{"echo": {ReadOnly: true}}, ProtocolVersions: []string{"2025-06-18", "2026-07-28"}, AllowQLRead: true}}}
+	data, _ := json.Marshal(Config{MCPClient: &cfg})
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	config, err := loadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager, err := loadNyanMCPConfig(config.MCPClient)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(manager.cancel)
+	return manager, script
+}
+func nyanMCPTestVM(manager *nyanMCPManager, ctx context.Context, script, mode string) *goja.Runtime {
+	vm := goja.New()
+	registerNyanMCP(vm, manager, ctx, script, mode)
+	return vm
+}
+func nyanMCPTestCode(t *testing.T, vm *goja.Runtime, source, code, state string) {
+	t.Helper()
+	value, err := vm.RunString(`(function(){try{` + source + `;return 'NO_ERROR'}catch(e){return [e.name,e.code,e.executionState,e.message,e.rpcCode||0].join('|')}})()`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := value.String()
+	if !strings.HasPrefix(got, "NyanMCPError|"+code+"|"+state+"|") || strings.Contains(got, "SERVER_SECRET") {
+		t.Fatalf("got %q, want %s/%s", got, code, state)
+	}
+}
+func TestNyanMCPResults(t *testing.T) {
+	for _, sse := range []bool{false, true} {
+		for _, structured := range []string{`{"count":0}`, `false`, `0`, `null`, `""`, `[]`, `[1,2]`, `true`, `"ok"`, `1.25`, ``} {
+			t.Run(fmt.Sprintf("sse=%v/%s", sse, structured), func(t *testing.T) {
+				raw := `{"resultType":"complete","content":[{"type":"text","text":"{\"count\":0}","annotations":{"audience":["user"]}},{"type":"image","mimeType":"image/png","data":"aGVsbG8="},{"type":"audio","mimeType":"audio/wav","data":"AA=="},{"type":"resource_link","uri":"https://example.invalid/no-fetch","name":"r"},{"type":"resource","resource":{"uri":"file:///never-read","text":"opaque"}}],"_meta":{"source":"fixture"},"vendorExtension":{"x":1},"isError":false`
+				if structured != "" {
+					raw += `,"structuredContent":` + structured
+				}
+				raw += `}`
+				f := &nyanMCPFixture{modern: true, sse: sse, result: json.RawMessage(raw), paged: true}
+				manager, script := nyanMCPTestManager(t, f)
+				vm := nyanMCPTestVM(manager, context.Background(), script, "operation")
+				value, err := vm.RunString(`JSON.stringify(nyanCallMCP({connection:'local',tool:'echo',arguments:{n:1}}))`)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var want, got any
+				_ = json.Unmarshal([]byte(raw), &want)
+				_ = json.Unmarshal([]byte(value.String()), &got)
+				if !reflect.DeepEqual(want, got) {
+					t.Fatalf("result changed: %s", value)
+				}
+				if f.calls != 1 {
+					t.Fatalf("calls=%d", f.calls)
+				}
+			})
+		}
+	}
+}
+func TestNyanMCPLegacyAndErrors(t *testing.T) {
+	cases := []struct {
+		name, raw, code string
+		modern, rpc     bool
+		status          int
+		output          any
+	}{
+		{name: "legacy", raw: `{"content":[],"structuredContent":{"n":0}}`},
+		{name: "legacy-null", raw: `{"content":[],"structuredContent":null}`, code: "UNSUPPORTED_RESULT"},
+		{name: "tool-error", raw: `{"content":[{"type":"text","text":"failure"}],"isError":true}`, output: map[string]any{"type": "object", "required": []string{"x"}}},
+		{name: "rpc", rpc: true, code: "MCP_RPC"},
+		{name: "rpc-http-400", rpc: true, status: 400, code: "MCP_RPC"},
+		{name: "content-invalid", modern: true, raw: `{"content":[{"type":"text"}]}`, code: "UNSUPPORTED_RESULT"},
+		{name: "http-auth", status: 401, code: "AUTH_REQUIRED", raw: `{"content":[]}`},
+		{name: "http", status: 500, code: "TRANSPORT", raw: `{"content":[]}`},
+		{name: "large-number", modern: true, raw: `{"content":[],"structuredContent":9007199254740993}`, code: "NUMBER_RANGE"},
+		{name: "output", modern: true, raw: `{"content":[],"structuredContent":false}`, output: map[string]any{"type": "object"}, code: "OUTPUT_SCHEMA"},
+		{name: "output-null", modern: true, raw: `{"content":[],"structuredContent":null}`, output: map[string]any{"type": "null"}},
+		{name: "output-missing", modern: true, raw: `{"content":[]}`, output: map[string]any{"type": "null"}, code: "OUTPUT_SCHEMA"},
+		{name: "input-required", modern: true, raw: `{"resultType":"input_required","inputRequests":{},"requestState":"opaque"}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &nyanMCPFixture{modern: tc.modern, result: json.RawMessage(tc.raw), rpc: tc.rpc, status: tc.status, output: tc.output}
+			manager, script := nyanMCPTestManager(t, f)
+			vm := nyanMCPTestVM(manager, context.Background(), script, "operation")
+			source := `nyanCallMCP({connection:'local',tool:'echo'})`
+			if tc.code != "" {
+				nyanMCPTestCode(t, vm, source, tc.code, "unknown")
+			} else {
+				if _, err := vm.RunString(source); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !tc.modern {
+				if !strings.Contains(strings.Join(f.methods, ","), "initialize,notifications/initialized,tools/list,tools/call") {
+					t.Fatal(f.methods)
+				}
+			}
+			if f.calls != 1 {
+				t.Fatalf("must not retry, calls=%d", f.calls)
+			}
+		})
+	}
+}
+func TestNyanMCPInputAndAuthorization(t *testing.T) {
+	f := &nyanMCPFixture{modern: true, result: json.RawMessage(`{"content":[]}`)}
+	manager, script := nyanMCPTestManager(t, f)
+	vm := nyanMCPTestVM(manager, context.Background(), script, "operation")
+	for _, source := range []string{
+		`nyanCallMCP()`, `nyanCallMCP(null)`, `nyanCallMCP([])`, `nyanCallMCP({connection:'local',tool:'echo'},1)`,
+		`nyanCallMCP({connection:'local',tool:'echo',url:'http://bad'})`,
+		`nyanCallMCP({connection:'local',tool:'echo',arguments:null})`, `nyanCallMCP({connection:'local',tool:'echo',arguments:[]})`,
+		`nyanCallMCP({connection:'local',tool:'echo',arguments:{n:undefined}})`, `nyanCallMCP({connection:'local',tool:'echo',arguments:{n:NaN}})`,
+		`nyanCallMCP({connection:'local',tool:'echo',arguments:{n:Infinity}})`, `nyanCallMCP({connection:'local',tool:'echo',arguments:{n:()=>1}})`,
+		`nyanCallMCP({connection:'local',tool:'echo',arguments:{n:new Date()}})`, `nyanCallMCP({connection:'local',tool:'echo',arguments:{n:9007199254740992}})`,
+		`nyanCallMCP({connection:'local',tool:'echo',options:{timeoutMs:0}})`, `nyanCallMCP({connection:'local',tool:'echo',options:{timeoutMs:120001}})`,
+		`nyanCallMCP({connection:'local',tool:'echo',options:{unknown:1}})`, `nyanCallMCP({connection:'local',tool:'echo',arguments:{toJSON(){throw 'getter ran'}}})`,
+		`nyanCallMCP({get connection(){throw 'getter ran'},tool:'echo'})`,
+		`var cycle={};cycle.self=cycle;nyanCallMCP({connection:'local',tool:'echo',arguments:cycle})`,
+		`nyanCallMCP(new Proxy({},{ownKeys(){throw 'trap ran'}}))`,
+		`nyanCallMCP({connection:'local',tool:'echo',arguments:{nested:new Proxy({},{ownKeys(){throw 'trap ran'}})}})`,
+		`nyanCallMCP({connection:'local',tool:'echo',arguments:{x:[,1]}})`,
+	} {
+		nyanMCPTestCode(t, vm, source, "INVALID_ARGUMENT", "not_sent")
+	}
+	nyanMCPTestCode(t, vm, `nyanCallMCP({connection:'bad',tool:'echo'})`, "CONNECTION_NOT_ALLOWED", "not_sent")
+	nyanMCPTestCode(t, vm, `nyanCallMCP({connection:'local',tool:'bad'})`, "TOOL_NOT_ALLOWED", "not_sent")
+	nyanMCPTestCode(t, vm, `nyanCallMCP({connection:'local',tool:'echo',arguments:{n:'1'}})`, "INPUT_SCHEMA", "not_sent")
+	manager.endpoints["local"].config.AllowedScripts = nil
+	nyanMCPTestCode(t, vm, `nyanCallMCP({connection:'local',tool:'echo'})`, "CALLER_NOT_ALLOWED", "not_sent")
+	if f.calls != 0 {
+		t.Fatal("invalid request sent")
+	}
+}
+func TestNyanMCPLimitsAndCancellation(t *testing.T) {
+	for _, name := range []string{"timeout", "cancel", "size", "protocol", "ql-disabled", "ql-write", "render-write", "busy", "ssrf", "malformed"} {
+		t.Run(name, func(t *testing.T) {
+			f := &nyanMCPFixture{modern: true, result: json.RawMessage(`{"content":[]}`)}
+			manager, script := nyanMCPTestManager(t, f)
+			ep := manager.endpoints["local"]
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			mode := "operation"
+			code, state := "", "not_sent"
+			switch name {
+			case "timeout":
+				f.delay = time.Second
+				ep.config.TimeoutMs = 40
+				code, state = "TIMEOUT", "unknown"
+			case "cancel":
+				cancel()
+				code = "CANCELLED"
+			case "size":
+				ep.config.MaxResultBytes = 512
+				f.result = json.RawMessage(`{"content":[{"type":"text","text":"` + strings.Repeat("x", 1024) + `"}]}`)
+				code, state = "RESULT_TOO_LARGE", "unknown"
+			case "protocol":
+				ep.config.ProtocolVersions = []string{"2025-06-18"}
+				code = "PROTOCOL_VERSION"
+			case "ql-disabled":
+				mode = "ql"
+				ep.config.AllowQLRead = false
+				code = "QL_TRANSACTION"
+			case "ql-write":
+				mode = "ql"
+				ep.config.Tools["echo"] = nyanMCPToolPolicy{}
+				code = "QL_TRANSACTION"
+			case "render-write":
+				mode = "render"
+				ep.config.Tools["echo"] = nyanMCPToolPolicy{}
+				code = "RENDER_WRITE_FORBIDDEN"
+			case "busy":
+				ep.slots = make(chan struct{}, 1)
+				ep.slots <- struct{}{}
+				code = "BUSY"
+			case "ssrf":
+				ep.networks = nil
+				code = "CONNECTION_NOT_ALLOWED"
+			case "malformed":
+				f.malformed = true
+				code, state = "TRANSPORT", "unknown"
+			}
+			vm := nyanMCPTestVM(manager, ctx, script, mode)
+			started := time.Now()
+			nyanMCPTestCode(t, vm, `nyanCallMCP({connection:'local',tool:'echo'})`, code, state)
+			if name == "timeout" && time.Since(started) > time.Second {
+				t.Fatal("cancellation did not release call")
+			}
+		})
+	}
+}
+func TestNyanMCPStdioHelper(t *testing.T) {
+	if os.Getenv("NYAN_MCP_TEST_CHILD") == "" {
+		return
+	}
+	f := &nyanMCPFixture{result: json.RawMessage(`{"content":[{"type":"text","text":"stdio"}],"structuredContent":{"count":0}}`)}
+	scan := bufio.NewScanner(os.Stdin)
+	for scan.Scan() {
+		var request struct {
+			Method string `json:"method"`
+		}
+		_ = json.Unmarshal(scan.Bytes(), &request)
+		if request.Method == "tools/call" && os.Getenv("NYAN_MCP_TEST_CHILD") == "delay" {
+			time.Sleep(5 * time.Second)
+		}
+		response := f.response(scan.Bytes())
+		if response != nil {
+			fmt.Println(string(response))
+		}
+	}
+	os.Exit(0)
+}
+func TestNyanMCPStdio(t *testing.T) {
+	script := writeFixtureFile(t, "0")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret := filepath.Join(t.TempDir(), "child")
+	if err := os.WriteFile(secret, []byte("1"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Exercise startup validation as well as child I/O; directly replacing an
+	// HTTP endpoint's config used to hide Windows file-mode validation failures.
+	manager, err := loadNyanMCPConfig(&nyanMCPConfig{Connections: map[string]nyanMCPConnectionConfig{"local": {
+		Transport: "stdio", Executable: exe, Args: []string{"-test.run=^TestNyanMCPStdioHelper$"},
+		Directory: t.TempDir(), EnvironmentFiles: map[string]string{"NYAN_MCP_TEST_CHILD": secret},
+		CredentialMode: "service", AllowedScripts: []string{script}, Tools: map[string]nyanMCPToolPolicy{"echo": {ReadOnly: true}},
+		ProtocolVersions: []string{"2025-06-18"},
+	}}})
+	if err != nil {
+		t.Fatalf("stdio startup validation failed: %v", err)
+	}
+	t.Cleanup(manager.cancel)
+	vm := nyanMCPTestVM(manager, context.Background(), script, "operation")
+	value, err := vm.RunString(`nyanCallMCP({connection:'local',tool:'echo'}).content[0].text`)
+	if err != nil || value.String() != "stdio" {
+		t.Fatalf("value=%v err=%v", value, err)
+	}
+}
+func TestNyanMCPSecurityHelpers(t *testing.T) {
+	ep := &nyanMCPEndpoint{}
+	for _, address := range []string{"127.0.0.1", "::1", "169.254.169.254", "100.100.100.200", "10.0.0.1", "192.168.1.2", "fc00::1", "0.0.0.0", "224.0.0.1", "100.64.0.1"} {
+		if ep.permitsIP(net.ParseIP(address)) {
+			t.Fatal(address)
+		}
+	}
+	if !ep.permitsIP(net.ParseIP("8.8.8.8")) {
+		t.Fatal("public IP rejected")
+	}
+	if nyanMCPSchema(map[string]any{"$ref": "file:///etc/passwd"}, map[string]any{}) == nil {
+		t.Fatal("external schema accepted")
+	}
+	secret := filepath.Join(t.TempDir(), "secret")
+	_ = os.WriteFile(secret, []byte("secret"), 0644)
+	if _, err := nyanMCPSecret(secret); (err != nil) != (runtime.GOOS != "windows") {
+		t.Fatalf("credential permission check on %s: %v", runtime.GOOS, err)
+	}
+	path := filepath.Join(t.TempDir(), "config.json")
+	_ = os.WriteFile(path, []byte(`{"mcpClient":{"connections":{},"unknown":true}}`), 0600)
+	if _, err := loadConfig(path); err == nil {
+		t.Fatal("unknown config field accepted")
+	}
+}
+
+func TestNyanMCPPlatformFileValidation(t *testing.T) {
+	for _, goos := range []string{"windows", "linux", "darwin"} {
+		t.Run(goos, func(t *testing.T) {
+			for _, tc := range []struct {
+				name      string
+				mode      os.FileMode
+				windowsOK bool
+				unixOK    bool
+			}{
+				{"inventory.exe", 0666, true, false},
+				{"inventory.EXE", 0444, true, false},
+				{"inventory.exe", 0755, true, true},
+				{"inventory", 0755, false, true},
+				{"inventory.exe", os.ModeDir | 0777, false, false},
+				{"inventory.exe", os.ModeNamedPipe | 0600, false, false},
+				{"inventory.exe", 0775, true, false},
+				{"inventory.cmd", 0666, false, false},
+				{"inventory.bat", 0666, false, false},
+				{"node", 0755, false, false},
+				{"cmd.exe", 0755, false, false},
+			} {
+				want := tc.unixOK
+				if goos == "windows" {
+					want = tc.windowsOK
+				}
+				if got := nyanMCPExecutableAllowed(tc.name, tc.mode, goos); got != want {
+					t.Errorf("executable %s mode %v: allowed=%v, want %v", tc.name, tc.mode, got, want)
+				}
+			}
+			for _, tc := range []struct {
+				mode      os.FileMode
+				windowsOK bool
+				unixOK    bool
+			}{
+				{0600, true, true}, {0400, true, true},
+				{0666, true, false}, {0444, true, false}, {0640, true, false},
+				{os.ModeDir | 0700, false, false}, {os.ModeNamedPipe | 0600, false, false},
+			} {
+				want := tc.unixOK
+				if goos == "windows" {
+					want = tc.windowsOK
+				}
+				if got := nyanMCPSecretFileAllowed(tc.mode, goos); got != want {
+					t.Errorf("secret mode %v: allowed=%v, want %v", tc.mode, got, want)
+				}
+			}
+		})
+	}
+	for _, name := range []string{"powershell.exe", "PWSH.EXE", "node.exe", "python.exe", "npm.exe", "go.exe"} {
+		if nyanMCPExecutableAllowed(name, 0666, "windows") {
+			t.Errorf("Windows interpreter %s accepted", name)
+		}
+	}
+}
+
+// END shared nyanCallMCP conformance tests.
+
+func TestNyanMCPConcurrentCancellationAndShutdown(t *testing.T) {
+	f := &nyanMCPFixture{modern: true, result: json.RawMessage(`{"content":[],"structuredContent":0}`), delay: 100 * time.Millisecond}
+	manager, script := nyanMCPTestManager(t, f)
+	var wg sync.WaitGroup
+	errorsCh := make(chan error, 4)
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			raw, err := manager.call(context.Background(), script, "operation", []byte(`{"connection":"local","tool":"echo"}`))
+			if err != nil {
+				errorsCh <- err
+			} else if !bytes.Contains(raw, []byte(`"structuredContent":0`)) {
+				errorsCh <- fmt.Errorf("wrong response")
+			}
+		}()
+	}
+	wg.Wait()
+	close(errorsCh)
+	for err := range errorsCh {
+		t.Error(err)
+	}
+	// Cancellation during an already-sent call must remain unknown, release its
+	// slot, and not turn into a second tools/call.
+	f.delay = time.Second
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan *nyanMCPError, 1)
+	go func() {
+		_, err := manager.call(ctx, script, "operation", []byte(`{"connection":"local","tool":"echo"}`))
+		done <- err
+	}()
+	deadline := time.After(time.Second)
+	for {
+		f.mu.Lock()
+		calls := f.calls
+		f.mu.Unlock()
+		if calls == 5 {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("call never started")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err == nil || err.Code != "CANCELLED" || err.ExecutionState != "unknown" {
+			t.Fatalf("%+v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cancel did not unblock")
+	}
+	if len(manager.slots) != 0 || len(manager.endpoints["local"].slots) != 0 {
+		t.Fatal("slot leaked")
+	}
+	manager.cancel()
+	_, err := manager.call(context.Background(), script, "operation", []byte(`{"connection":"local","tool":"echo"}`))
+	if err == nil || err.Code != "CANCELLED" {
+		t.Fatalf("shutdown: %+v", err)
+	}
+}
+func TestNyanMCPGuardDoesNotExecuteUserCode(t *testing.T) {
+	manager := newNyanMCPManager()
+	vm := nyanMCPTestVM(manager, context.Background(), "", "operation")
+	_, err := vm.RunString(`var ran=0; var evil={get connection(){ran++;return 'local'},tool:'echo'}; JSON.stringify=()=>{ran++;return '{}'}; Object.prototype.hasOwnProperty=()=>true; Number.isInteger=()=>true; Array.prototype.indexOf=()=>{ran++;return -1};`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nyanMCPTestCode(t, vm, `nyanCallMCP(evil)`, "INVALID_ARGUMENT", "not_sent")
+	if vm.Get("ran").ToInteger() != 0 {
+		t.Fatal("implicit user code executed")
+	}
+}
+func TestNyanMCPScheduleStopCancelsContext(t *testing.T) {
+	job := newScheduleRuntime(scheduleJobConfig{})
+	ctx, done := job.beginMCPExecution()
+	defer done()
+	job.update(nil)
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("job removal did not cancel")
+	}
+}
+
+func TestNyanMCPPUIIntegrationAndRenderGuard(t *testing.T) {
+	f := &nyanMCPFixture{modern: true, result: json.RawMessage(`{"content":[],"structuredContent":null}`)}
+	manager, script := nyanMCPTestManager(t, f)
+	old := nyanMCPClient
+	nyanMCPClient = manager
+	t.Cleanup(func() { nyanMCPClient = old })
+	oldInclude := globalConfig.JavaScriptInclude
+	globalConfig.JavaScriptInclude = nil
+	t.Cleanup(func() { globalConfig.JavaScriptInclude = oldInclude })
+	if err := os.WriteFile(script, []byte(`JSON.stringify(nyanCallMCP({connection:'local',tool:'echo'}))`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	value, err := runJavaScriptValueWithContext(nil, nil, script, "", nil)
+	if err != nil || !strings.Contains(value.String(), `"structuredContent":null`) {
+		t.Fatalf("value=%v err=%v", value, err)
+	}
+	manager.endpoints["local"].config.Tools["echo"] = nyanMCPToolPolicy{}
+	html := filepath.Join(t.TempDir(), "view.html")
+	_ = os.WriteFile(html, []byte("<p>View</p>"), 0600)
+	_, err = runJavaScriptValueWithContext(nil, nil, script, html, nil)
+	if err == nil || !strings.Contains(err.Error(), "RENDER_WRITE_FORBIDDEN") {
+		t.Fatalf("render err=%v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	request := httptest.NewRequest(http.MethodGet, "/", nil).WithContext(ctx)
+	_, err = runJavaScriptValueWithContext(nil, &gin.Context{Request: request}, script, "", nil)
+	if err == nil || !strings.Contains(err.Error(), "CANCELLED") {
+		t.Fatalf("cancel err=%v", err)
+	}
+}
+
+func TestNyanMCPHTTPPolicyAndCredentialRotation(t *testing.T) {
+	f := &nyanMCPFixture{modern: true, result: json.RawMessage(`{"content":[]}`)}
+	manager, script := nyanMCPTestManager(t, f)
+	var mu sync.Mutex
+	var auths, versions []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		auths = append(auths, r.Header.Get("Authorization"))
+		versions = append(versions, r.Header.Get("MCP-Protocol-Version"))
+		mu.Unlock()
+		if r.Header.Get("Cookie") != "" {
+			t.Error("inbound cookie forwarded")
+		}
+		f.serve(w, r)
+	}))
+	defer server.Close()
+	ep := manager.endpoints["local"]
+	ep.config.URL = server.URL
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	ep.config.BearerTokenFile = tokenFile
+	for _, token := range []string{"test-token-A", "test-token-B"} {
+		if err := os.WriteFile(tokenFile, []byte(token), 0600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := manager.call(context.Background(), script, "operation", []byte(`{"connection":"local","tool":"echo"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(auths) != 6 {
+		t.Fatalf("requests=%d", len(auths))
+	}
+	for i, auth := range auths {
+		want := "Bearer test-token-A"
+		if i >= 3 {
+			want = "Bearer test-token-B"
+		}
+		if auth != want || versions[i] != "2026-07-28" {
+			t.Fatalf("auth/negotiated version mismatch at %d", i)
+		}
+	}
+}
+func TestNyanMCPRedirectAndTLS(t *testing.T) {
+	for _, kind := range []string{"redirect", "tls"} {
+		t.Run(kind, func(t *testing.T) {
+			f := &nyanMCPFixture{modern: true, result: json.RawMessage(`{"content":[]}`)}
+			manager, script := nyanMCPTestManager(t, f)
+			var server *httptest.Server
+			if kind == "redirect" {
+				server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					http.Redirect(w, r, manager.endpoints["local"].config.URL+"/other", http.StatusFound)
+				}))
+			} else {
+				server = httptest.NewTLSServer(http.HandlerFunc(f.serve))
+			}
+			defer server.Close()
+			manager.endpoints["local"].config.URL = server.URL
+			_, err := manager.call(context.Background(), script, "operation", []byte(`{"connection":"local","tool":"echo"}`))
+			if err == nil || err.Code != "TRANSPORT" || err.ExecutionState != "not_sent" {
+				t.Fatalf("%+v", err)
+			}
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if f.calls != 0 {
+				t.Fatal("unauthorized redirect/TLS call")
+			}
+		})
+	}
+}
+func TestNyanMCPSSEIgnoresOtherEventTypes(t *testing.T) {
+	f := &nyanMCPFixture{modern: true, result: json.RawMessage(`{"content":[],"structuredContent":false}`)}
+	manager, script := nyanMCPTestManager(t, f)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, _ := io.ReadAll(r.Body)
+		var req struct {
+			Method string `json:"method"`
+		}
+		_ = json.Unmarshal(data, &req)
+		response := f.response(data)
+		if req.Method != "tools/call" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(response)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintf(w, "event: message\ndata: %s\n\nevent: ignored\ndata: %s\n\n", response, strings.ReplaceAll(string(response), "false", "true"))
+	}))
+	defer server.Close()
+	manager.endpoints["local"].config.URL = server.URL
+	raw, err := manager.call(context.Background(), script, "operation", []byte(`{"connection":"local","tool":"echo"}`))
+	if err != nil || !bytes.Contains(raw, []byte(`"structuredContent":false`)) {
+		t.Fatalf("raw=%s err=%v", raw, err)
+	}
+}
+
+func TestNyanMCPGuardWithPrototypePollution(t *testing.T) {
+	vm := nyanMCPTestVM(newNyanMCPManager(), context.Background(), "", "operation")
+	_, err := vm.RunString(`var ran=0; var evil={get connection(){ran++;return 'local'},tool:'echo'};Object.defineProperty(Object.prototype,'value',{get:function(){ran++;return 'local'}});Array.prototype[Symbol.iterator]=function(){ran++;throw 0};`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = vm.RunString(`try{nyanCallMCP(evil)}catch(e){}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vm.Get("ran").ToInteger() != 0 {
+		t.Fatal("prototype callback executed")
+	}
+}
+
+func TestNyanMCPPUIRenderRestrictionSurvivesInternalAPI(t *testing.T) {
+	f := &nyanMCPFixture{modern: true, result: json.RawMessage(`{"content":[]}`)}
+	manager, child := nyanMCPTestManager(t, f)
+	old := nyanMCPClient
+	nyanMCPClient = manager
+	t.Cleanup(func() { nyanMCPClient = old })
+	oldInclude := globalConfig.JavaScriptInclude
+	globalConfig.JavaScriptInclude = nil
+	t.Cleanup(func() { globalConfig.JavaScriptInclude = oldInclude })
+	manager.endpoints["local"].config.Tools["echo"] = nyanMCPToolPolicy{}
+	dir := t.TempDir()
+	parent := filepath.Join(dir, "render.js")
+	html := filepath.Join(dir, "render.html")
+	_ = os.WriteFile(parent, []byte(`nyanCallMe({api:'child'})`), 0600)
+	_ = os.WriteFile(html, []byte("<p>View</p>"), 0600)
+	_ = os.WriteFile(child, []byte(`nyanCallMCP({connection:'local',tool:'echo'})`), 0600)
+	snapshot := &APIConfigSnapshot{Config: APIConfig{"child": {Script: child}}}
+	_, err := runJavaScriptValueWithContext(snapshot, nil, parent, html, nil)
+	if err == nil || !strings.Contains(err.Error(), "RENDER_WRITE_FORBIDDEN") {
+		t.Fatalf("%v", err)
+	}
+	if f.calls != 0 {
+		t.Fatal("render escalated through internal API")
+	}
+}
+
+func TestNyanMCPStdioTimeoutReapsChild(t *testing.T) {
+	manager, script := nyanMCPTestManager(t, &nyanMCPFixture{})
+	ep := manager.endpoints["local"]
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(t.TempDir(), "mode")
+	if err := os.WriteFile(file, []byte("delay"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ep.config.Transport = "stdio"
+	ep.config.Executable = exe
+	ep.config.Args = []string{"-test.run=^TestNyanMCPStdioHelper$"}
+	ep.config.Directory = t.TempDir()
+	ep.config.EnvironmentFiles = map[string]string{"NYAN_MCP_TEST_CHILD": file}
+	ep.config.TimeoutMs = 500
+	started := time.Now()
+	_, failure := manager.call(context.Background(), script, "operation", []byte(`{"connection":"local","tool":"echo"}`))
+	if failure == nil || failure.Code != "TIMEOUT" || failure.ExecutionState != "unknown" {
+		t.Fatalf("%+v", failure)
+	}
+	if time.Since(started) > 2*time.Second || len(manager.slots) != 0 {
+		t.Fatal("child cleanup exceeded deadline or leaked slot")
+	}
+}
+
+func TestNyanMCPBackgroundContextPreservesAbsentRequest(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	source := nyanMCPGinWithContext(nil, ctx)
+	nested := readOnlyScriptRequestContext(source)
+	if source.Request != nil || nested.Request != nil {
+		t.Fatal("background execution invented an HTTP request")
+	}
+	cancel()
+	if nyanMCPGinParent(nested).Err() != context.Canceled {
+		t.Fatal("nested cancellation lost")
+	}
+}
+
+func TestJavaScriptIncludeCacheConfiguration(t *testing.T) {
+	for _, tc := range []struct {
+		name, config     string
+		enabled, invalid bool
+	}{
+		{name: "omitted", config: `{}`},
+		{name: "disabled", config: `{"javascript_include_cache":false}`},
+		{name: "enabled", config: `{"javascript_include_cache":true}`, enabled: true},
+		{name: "string", config: `{"javascript_include_cache":"true"}`, invalid: true},
+		{name: "number", config: `{"javascript_include_cache":1}`, invalid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := loadConfig(writeFixtureFile(t, tc.config))
+			if (err != nil) != tc.invalid {
+				t.Fatalf("loadConfig error = %v, invalid = %v", err, tc.invalid)
+			}
+			if err == nil && cfg.JavaScriptIncludeCache != tc.enabled {
+				t.Fatalf("cache = %v, want %v", cfg.JavaScriptIncludeCache, tc.enabled)
+			}
+		})
+	}
+}
+
+func TestJavaScriptIncludeCacheHTTP(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cache=%v", enabled), func(t *testing.T) {
+			dir := t.TempDir()
+			include := filepath.Join(dir, "first.js")
+			writeTestFile(t, include, `var sharedCount = 0; const prefix = "original"; // no trailing newline`)
+			writeTestFile(t, filepath.Join(dir, "second.js"), `const sharedValue = prefix + "!";`)
+			script, html := filepath.Join(dir, "main.js"), filepath.Join(dir, "template.html")
+			paramCheck, outCheck := filepath.Join(dir, "param.js"), filepath.Join(dir, "out.js")
+			const check = `if (sharedValue !== nyanAllParams.want || ++sharedCount !== 1) throw new Error("include or VM isolation mismatch"); ({success:true,status:200,result:null});`
+			writeTestFile(t, paramCheck, check)
+			writeTestFile(t, outCheck, check)
+			writeBody := func(version string) {
+				writeTestFile(t, script, fmt.Sprintf(`({status:200,contentType:"application/json",body:{value:sharedValue,count:++sharedCount,version:%q,html:nyanHtmlCode}});`, version))
+				writeTestFile(t, html, version)
+			}
+			writeBody("one")
+			router := newRequestRegressionRouter(t, APIConfig{"cached": {Script: script, HTML: html, ParamCheck: paramCheck, OutCheck: outCheck}})
+			configPath := filepath.Join(dir, "config.json")
+			writeTestFile(t, configPath, fmt.Sprintf(`{"javascript_include":["first.js","second.js"],"javascript_include_cache":%v}`, enabled))
+			cfg, err := loadConfig(configPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			adjustConfigPaths(dir, &cfg)
+			globalConfig = cfg
+			// A different executable directory verifies config-relative includes.
+			exeDir := t.TempDir()
+			if err := globalConfig.prepareJavaScriptIncludes(exeDir); err != nil {
+				t.Fatal(err)
+			}
+			request := func(want string, status int) *httptest.ResponseRecorder {
+				t.Helper()
+				rec := httptest.NewRecorder()
+				router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/cached?want="+url.QueryEscape(want+"!"), nil))
+				if rec.Code != status {
+					t.Fatalf("status = %d, want %d; body = %s", rec.Code, status, rec.Body.String())
+				}
+				return rec
+			}
+			assertBody := func(want, version string) {
+				t.Helper()
+				rec := request(want, http.StatusOK)
+				var got map[string]interface{}
+				if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+					t.Fatal(err)
+				}
+				expected := map[string]interface{}{"value": want + "!", "count": float64(1), "version": version, "html": version}
+				if !reflect.DeepEqual(got, expected) {
+					t.Fatalf("body = %#v, want %#v", got, expected)
+				}
+			}
+			// Change before the first request: the cache must be prepared at startup.
+			writeTestFile(t, include, `var sharedCount = 0; const prefix = "changed";`)
+			want := "changed"
+			if enabled {
+				want = "original"
+			}
+			assertBody(want, "one")
+			writeBody("two")
+			assertBody(want, "two")
+			// Check scripts themselves remain live, as do the main script and HTML.
+			writeTestFile(t, paramCheck, `({success:false,status:403,result:null});`)
+			request(want, http.StatusForbidden)
+			writeTestFile(t, paramCheck, check)
+			writeTestFile(t, outCheck, `({success:false,status:409,result:null});`)
+			request(want, http.StatusConflict)
+			writeTestFile(t, outCheck, check)
+			// API hot reload must not replace the startup source cache.
+			publishAPISnapshot(&APIConfigSnapshot{Config: APIConfig{"cached": {Script: script, HTML: html, ParamCheck: paramCheck, OutCheck: outCheck}}})
+			if err := os.Remove(include); err != nil {
+				t.Fatal(err)
+			}
+			if enabled {
+				assertBody(want, "two")
+			} else {
+				request(want, http.StatusInternalServerError)
+			}
+			writeTestFile(t, include, `var sharedCount = 0; const prefix = "restarted";`)
+			if err := globalConfig.prepareJavaScriptIncludes(exeDir); err != nil {
+				t.Fatal(err)
+			}
+			assertBody("restarted", "two")
+		})
+	}
+}
+
+func TestJavaScriptIncludeCachePreparation(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Config{JavaScriptIncludeCache: true}
+	if _, err := cfg.javaScriptIncludes(dir); err == nil {
+		t.Fatal("uninitialized cache was accepted")
+	}
+	if err := cfg.prepareJavaScriptIncludes(dir); err != nil {
+		t.Fatal(err)
+	}
+	if source, err := cfg.javaScriptIncludes(dir); err != nil || source != "" {
+		t.Fatalf("empty includes: source = %q, error = %v", source, err)
+	}
+	writeTestFile(t, filepath.Join(dir, "first.js"), `const first = 1;`)
+	cfg.JavaScriptInclude = []string{"first.js", "missing.js"}
+	if err := cfg.prepareJavaScriptIncludes(dir); err == nil || !strings.Contains(err.Error(), "missing.js") {
+		t.Fatalf("missing include error = %v", err)
+	}
+	if _, err := cfg.javaScriptIncludes(dir); err == nil {
+		t.Fatal("failed preparation left a partial or stale cache")
+	}
+	cfg.JavaScriptIncludeCache = false
+	if err := cfg.prepareJavaScriptIncludes(dir); err != nil {
+		t.Fatalf("disabled cache must defer reads until execution: %v", err)
+	}
+	if _, err := cfg.javaScriptIncludes(dir); err == nil {
+		t.Fatal("disabled cache did not read the missing include")
+	}
+}
+
+func TestJavaScriptIncludeCacheConcurrentExecution(t *testing.T) {
+	previous := globalConfig
+	t.Cleanup(func() { globalConfig = previous })
+	include := writeFixtureFile(t, `globalThis.count = (globalThis.count || 0) + 1;`)
+	script := writeFixtureFile(t, `count === 1;`)
+	globalConfig = Config{JavaScriptInclude: []string{include}, JavaScriptIncludeCache: true}
+	if err := globalConfig.prepareJavaScriptIncludes(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(include); err != nil {
+		t.Fatal(err)
+	}
+	const workers = 16
+	results := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			value, err := runJavaScriptValueWithContext(nil, nil, script, "", nil)
+			if err == nil && !value.ToBoolean() {
+				err = errors.New("JavaScript global state leaked between executions")
+			}
+			results <- err
+		}()
+	}
+	for i := 0; i < workers; i++ {
+		if err := <-results; err != nil {
+			t.Error(err)
+		}
+	}
+}
+
+func TestJavaScriptIncludeCacheStartup(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cache=%v", enabled), func(t *testing.T) {
+			dir := t.TempDir()
+			configPath, apiPath := filepath.Join(dir, "config.json"), filepath.Join(dir, "api.json")
+			writeTestFile(t, configPath, fmt.Sprintf(`{"javascript_include":["missing.js"],"javascript_include_cache":%v}`, enabled))
+			writeTestFile(t, apiPath, `{}`)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestMCPStdioLoggingHelper$", "--", "--config", configPath, "--api", apiPath, "--mcp-server", "missing")
+			cmd.Env = append(os.Environ(), "NYANPUI_TEST_STDIO_LOGGING_CHILD=1")
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			err := cmd.Run()
+			if err == nil || ctx.Err() != nil {
+				t.Fatalf("expected startup failure, got %v; context = %v; stderr = %s", err, ctx.Err(), stderr.String())
+			}
+			want := "mcp_stdio_selection_failed"
+			if enabled {
+				want = "javascript_include_load_failed"
+			}
+			if !strings.Contains(stderr.String(), want) || stdout.Len() != 0 {
+				t.Fatalf("expected %s on stderr only; stdout = %q; stderr = %q", want, stdout.String(), stderr.String())
+			}
+		})
+	}
+}
+
+func TestNyanMCPHTTPCloseRespectsCallContext(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		duringCall bool
+	}{
+		{name: "timeout-before-close", duringCall: true},
+		{name: "timeout-during-close"},
+		{name: "parent-deadline-during-close"},
+		{name: "parent-cancel-during-close"},
+		{name: "shutdown-during-close"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &nyanMCPFixture{result: json.RawMessage(`{"content":[]}`)}
+			if tc.duringCall {
+				f.delay = time.Minute
+			}
+			manager, script := nyanMCPTestManager(t, f)
+			defer manager.cancel()
+			ep := manager.endpoints["local"]
+			ep.config.TimeoutMs = 5000
+			ep.config.MaxTimeoutMs = 5000
+			if strings.HasPrefix(tc.name, "timeout-") {
+				ep.config.TimeoutMs = 250
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tc.name == "parent-deadline-during-close" {
+				var deadlineCancel context.CancelFunc
+				ctx, deadlineCancel = context.WithTimeout(ctx, 250*time.Millisecond)
+				defer deadlineCancel()
+			}
+			callStarted := make(chan struct{})
+			closeStarted := make(chan struct{})
+			closeCancelled := make(chan struct{})
+			release := make(chan struct{})
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodDelete {
+					close(closeStarted)
+					// Send headers and then stall the body, exercising the entire
+					// HTTP exchange rather than only the response-header timeout.
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte("{"))
+					w.(http.Flusher).Flush()
+					select {
+					case <-r.Context().Done():
+						close(closeCancelled)
+					case <-release:
+					}
+					return
+				}
+				data, _ := io.ReadAll(r.Body)
+				r.Body = io.NopCloser(bytes.NewReader(data))
+				var req struct {
+					Method string `json:"method"`
+				}
+				_ = json.Unmarshal(data, &req)
+				if req.Method == "initialize" {
+					w.Header().Set("Mcp-Session-Id", "close-context-test")
+				}
+				if req.Method == "tools/call" {
+					close(callStarted)
+				}
+				f.serve(w, r)
+			}))
+			defer server.Close()
+			defer close(release)
+			ep.config.URL = server.URL
+			type callResult struct {
+				raw     []byte
+				failure *nyanMCPError
+			}
+			done := make(chan callResult, 1)
+			go func() {
+				raw, failure := manager.call(ctx, script, "operation", []byte(`{"connection":"local","tool":"echo"}`))
+				done <- callResult{raw: raw, failure: failure}
+			}()
+			started := closeStarted
+			if tc.duringCall {
+				started = callStarted
+			}
+			select {
+			case <-started:
+			case result := <-done:
+				t.Fatalf("call returned before reaching test stage: %+v", result.failure)
+			case <-time.After(2 * time.Second):
+				t.Fatal("call did not reach test stage")
+			}
+			switch tc.name {
+			case "parent-cancel-during-close":
+				cancel()
+			case "shutdown-during-close":
+				manager.cancel()
+			}
+			select {
+			case result := <-done:
+				if tc.duringCall {
+					if result.failure == nil || result.failure.Code != "TIMEOUT" || result.failure.ExecutionState != "unknown" {
+						t.Fatalf("failure=%+v", result.failure)
+					}
+				} else if result.failure != nil || string(result.raw) != string(f.result) {
+					t.Fatalf("cleanup changed completed result: raw=%s failure=%+v", result.raw, result.failure)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("session cleanup ignored call cancellation or deadline")
+			}
+			if !tc.duringCall {
+				select {
+				case <-closeCancelled:
+				case <-time.After(time.Second):
+					t.Fatal("DELETE request remained active after cleanup")
+				}
+			}
+			if len(manager.slots) != 0 || len(ep.slots) != 0 {
+				t.Fatal("cleanup leaked a concurrency slot")
+			}
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if f.calls != 1 {
+				t.Fatalf("tools/call count=%d, want 1", f.calls)
+			}
+		})
+	}
+}
+
+// Exercise the shipped libraries through the same include and parameter path as
+// endpoint scripts. These cases cover regexp replacement, backreferences and
+// string concatenation across JavaScript engine upgrades.
+func runPlateCompatibilityScript(t *testing.T, template, script string, data map[string]interface{}) string {
+	t.Helper()
+	oldInclude := globalConfig.JavaScriptInclude
+	t.Cleanup(func() { globalConfig.JavaScriptInclude = oldInclude })
+	globalConfig.JavaScriptInclude = nil
+	for _, name := range []string{"nyanPlate.js", "nyanPlateToJson.js"} {
+		path, err := filepath.Abs(filepath.Join("javascript", "lib", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		globalConfig.JavaScriptInclude = append(globalConfig.JavaScriptInclude, path)
+	}
+	value, err := runJavaScriptValueWithContext(nil, nil,
+		writeFixtureFile(t, script), writeFixtureFile(t, template),
+		map[string]interface{}{"data": data})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return value.String()
+}
+
+func TestNyanPlateRenderingWithGoja(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		template string
+		data     map[string]interface{}
+		want     string
+	}{
+		{
+			name:     "unicode_and_replacement_characters",
+			template: `<h1 data-nyanString="title">old</h1><p data-nyanString="title"></p><b data-nyanString="missing"><!--既定 🐾--></b>`,
+			data:     map[string]interface{}{"title": "にゃん😺 $& $1"},
+			want:     `<h1 data-nyanDoneNyanString="title">にゃん😺 $& $1</h1><p data-nyanDoneNyanString="title">にゃん😺 $& $1</p><b data-nyanDoneNyanString="missing">既定 🐾</b>`,
+		},
+		{
+			name:     "attributes_and_booleans",
+			template: `<input data-nyanId="id" data-nyanClass="class" data-nyanValue="value" data-nyanChecked="checked" data-nyanDisabled="disabled"/><a data-nyanHref="href" data-nyanString="label"></a>`,
+			data: map[string]interface{}{
+				"id": "cat", "class": "active", "value": "日本語😺", "checked": true,
+				"disabled": false, "href": "/cats?q=1&lang=ja", "label": "詳細",
+			},
+			want: `<input id="cat" data-nyanDoneId="id" class="active" data-nyanDoneClass="class" value="日本語😺" data-nyanDoneValue="value" checked data-nyanDoneChecked="checked" data-nyanDoneDisabled="disabled"/><a href="/cats?q=1&lang=ja" data-nyanDoneHref="href" data-nyanDoneNyanString="label">詳細</a>`,
+		},
+		{
+			name:     "nested_loops_keep_item_values",
+			template: `<section data-nyanLoop="groups"><article><h2 data-nyanString="name"></h2><ul data-nyanLoop="items"><li data-nyanString="name"></li></ul></article></section>`,
+			data: map[string]interface{}{
+				"name": "親の値",
+				"groups": []interface{}{
+					map[string]interface{}{"name": "猫", "items": []interface{}{
+						map[string]interface{}{"name": "三毛😺"}, map[string]interface{}{"name": "黒猫🐈‍⬛"},
+					}},
+					map[string]interface{}{"name": "犬", "items": []interface{}{
+						map[string]interface{}{"name": "柴犬🐕"},
+					}},
+				},
+			},
+			want: `<section data-nyanLoop="groups"><article><h2 data-nyanDoneNyanString="name">猫</h2><ul data-nyanLoop="items"><li data-nyanDoneNyanString="name">三毛😺</li><li data-nyanDoneNyanString="name">黒猫🐈‍⬛</li></ul></article><article><h2 data-nyanDoneNyanString="name">犬</h2><ul data-nyanLoop="items"><li data-nyanDoneNyanString="name">柴犬🐕</li></ul></article></section>`,
+		},
+		{
+			name:     "empty_loop",
+			template: `<ul data-nyanLoop="items"><li data-nyanString="name">default</li></ul>`,
+			data:     map[string]interface{}{"items": []interface{}{}},
+			want:     `<ul data-nyanLoop="items"></ul>`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := runPlateCompatibilityScript(t, tc.template, `nyanPlate(nyanAllParams.data);`, tc.data)
+			if got != tc.want {
+				t.Fatalf("rendered HTML = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestNyanPlateJSONRoundTripWithGoja(t *testing.T) {
+	items := make([]interface{}, 128)
+	for i := range items {
+		items[i] = map[string]interface{}{
+			"name": fmt.Sprintf("猫 %d 😺 $&", i),
+			"href": fmt.Sprintf("/cats/%d?lang=ja&view=詳細", i),
+		}
+	}
+	data := map[string]interface{}{"title": "一覧🐾", "items": items}
+	const template = `<h1 data-nyanString="title"></h1><ul data-nyanLoop="items"><li><a data-nyanHref="href" data-nyanString="name"></a></li></ul>`
+	gotJSON := runPlateCompatibilityScript(t, template,
+		`JSON.stringify(nyanPlateToJson(nyanPlate(nyanAllParams.data)));`, data)
+	var got map[string]interface{}
+	if err := json.Unmarshal([]byte(gotJSON), &got); err != nil {
+		t.Fatalf("invalid JSON: %v; output=%q", err, gotJSON)
+	}
+	if !reflect.DeepEqual(got, data) {
+		t.Fatalf("round trip = %#v, want %#v", got, data)
+	}
+}
+
+func TestWSClientResultConversionDoesNotStopProcess(t *testing.T) {
+	if os.Getenv("NYANPUI_WS_RESULT_CHILD") != "1" {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestWSClientResultConversionDoesNotStopProcess$", "-test.count=1")
+		cmd.Env = append(os.Environ(), "NYANPUI_WS_RESULT_CHILD=1")
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("ws_client failed after result conversion error: %v\n%s", err, output)
+		}
+		return
+	}
+	globalConfig = Config{}
+	publishAPISnapshot(&APIConfigSnapshot{Config: APIConfig{}})
+	logs := captureServiceLogs(t, slog.LevelInfo)
+	script := writeFixtureFile(t, `nyanAllParams.ws_message_text === "bad"
+		? {toString() {throw new Error("result conversion failed");}}
+		: "continued";`)
+	reply := make(chan error, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			reply <- err
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+		for _, message := range []string{"bad", "good"} {
+			if err := conn.WriteMessage(websocket.TextMessage, []byte(message)); err != nil {
+				reply <- err
+				return
+			}
+		}
+		_, data, err := conn.ReadMessage()
+		if err == nil && string(data) != "continued" {
+			err = fmt.Errorf("unexpected reply: %q", data)
+		}
+		reply <- err
+		_, _, _ = conn.ReadMessage()
+	}))
+	defer server.Close()
+	worker := newWSClientRuntime(wsClientConfig{name: "result-test", scriptPath: script, connectURL: "ws" + strings.TrimPrefix(server.URL, "http")})
+	go worker.run()
+	defer func() {
+		worker.update(nil)
+		waitForRuntimeSignal(t, worker.done, "ws_client stop")
+	}()
+	select {
+	case err := <-reply:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("ws_client did not handle the next message")
+	}
+	worker.update(nil)
+	waitForRuntimeSignal(t, worker.done, "ws_client stop")
+	if !strings.Contains(logs.String(), "ws_client_script_failed") {
+		t.Fatalf("conversion error was not reported: %s", logs.String())
+	}
+}
+
+func TestScheduleResultConversionDoesNotStopProcess(t *testing.T) {
+	if os.Getenv("NYANPUI_SCHEDULE_RESULT_CHILD") != "1" {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestScheduleResultConversionDoesNotStopProcess$", "-test.count=1")
+		cmd.Env = append(os.Environ(), "NYANPUI_SCHEDULE_RESULT_CHILD=1")
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("schedule failed after result conversion error: %v\n%s", err, output)
+		}
+		return
+	}
+	synctest.Test(t, func(t *testing.T) {
+		globalConfig = Config{}
+		publishAPISnapshot(&APIConfigSnapshot{Config: APIConfig{}})
+		logs := captureServiceLogs(t, slog.LevelInfo)
+		schedule, err := parseCronSchedule("* * * * *")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := scheduleJobConfig{name: "result-test", schedule: schedule,
+			scriptPath: writeFixtureFile(t, `({toString() {throw new Error("result conversion failed");}});`)}
+		worker := newScheduleRuntime(cfg)
+		go worker.run()
+		t.Cleanup(func() {
+			worker.update(nil)
+			waitForRuntimeSignal(t, worker.done, "schedule stop")
+		})
+		synctest.Wait()
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		if !strings.Contains(logs.String(), "schedule_failed") {
+			t.Fatalf("conversion error was not reported: %s", logs.String())
+		}
+		cfg.scriptPath = writeFixtureFile(t, `"continued";`)
+		worker.update(&cfg)
+		synctest.Wait()
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		if !strings.Contains(logs.String(), "schedule_completed") {
+			t.Fatalf("schedule did not execute the next job: %s", logs.String())
+		}
+	})
+}
+
+func TestMCPToolResultExceptionsStayInRequest(t *testing.T) {
+	for _, script := range []string{
+		`({get value() {throw new Error("private getter error");}});`,
+		`[{toString() {throw new Error("private conversion error");}}];`,
+	} {
+		for _, transport := range []string{"stdio", "streamable_http"} {
+			t.Run(transport+"/"+script, func(t *testing.T) {
+				defer func() {
+					if recovered := recover(); recovered != nil {
+						t.Errorf("result conversion escaped as panic: %v", recovered)
+					}
+				}()
+				config := APIConfig{
+					"bad":  {Script: writeFixtureFile(t, script)},
+					"good": {Script: writeFixtureFile(t, `({ok:true});`)},
+					"mcp": {Type: apiTypeMCP, Transport: transport, AllowedOrigins: []string{"https://client.example"}, Tools: []MCPToolConfig{
+						{Name: "bad", API: "bad"}, {Name: "good", API: "good"},
+					}},
+				}
+				if err := validateMCPConfiguration(config); err != nil {
+					t.Fatal(err)
+				}
+				router := newRequestRegressionRouter(t, config)
+				requests := []string{
+					`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"bad","arguments":{}}}`,
+					`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"good","arguments":{}}}`,
+					`{"jsonrpc":"2.0","id":4,"method":"ping"}`,
+				}
+				var responses []string
+				if transport == "stdio" {
+					input := []string{
+						`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}`,
+						`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+					}
+					input = append(input, requests...)
+					var output bytes.Buffer
+					if err := serveMCPStdio(strings.NewReader(strings.Join(input, "\n")+"\n"), &output, currentAPISnapshot(), config["mcp"]); err != nil {
+						t.Fatal(err)
+					}
+					lines := strings.Split(strings.TrimSpace(output.String()), "\n")
+					if len(lines) != 4 {
+						t.Fatalf("responses = %s", output.String())
+					}
+					responses = lines[1:]
+				} else {
+					for _, request := range requests {
+						rec := serveMCPRegressionRequest(router, request)
+						if rec.Code != http.StatusOK {
+							t.Fatalf("HTTP status = %d; body=%s", rec.Code, rec.Body.String())
+						}
+						responses = append(responses, rec.Body.String())
+					}
+				}
+				for index, raw := range responses {
+					var response struct {
+						ID     int                    `json:"id"`
+						Error  json.RawMessage        `json:"error"`
+						Result map[string]interface{} `json:"result"`
+					}
+					if err := json.Unmarshal([]byte(raw), &response); err != nil {
+						t.Fatal(err)
+					}
+					if response.ID != index+2 || len(response.Error) != 0 || response.Result == nil {
+						t.Fatalf("unexpected response: %s", raw)
+					}
+					if index == 0 && (response.Result["isError"] != true || strings.Contains(raw, "private")) {
+						t.Fatalf("expected a Tool error without private details: %s", raw)
+					}
+					if index == 1 && (response.Result["isError"] != false || !strings.Contains(raw, `"ok":true`)) {
+						t.Fatalf("subsequent Tool failed: %s", raw)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestRequestJSONPreservesPrototypeKeys(t *testing.T) {
+	script := writeFixtureFile(t, `const JSON = {parse() {throw new Error("user JSON.parse must not parse request");}};
+	({contentType:"application/json",body:{
+		params:nyanAllParams,
+		own:Object.prototype.hasOwnProperty.call(nyanAllParams,"__proto__"),
+		plain:Object.getPrototypeOf(nyanAllParams) === Object.prototype,
+		principal:nyanAllParams.mcp_principal || null,
+		tool:nyanAllParams.mcp_tool || null,
+		nestedOwn:Object.prototype.hasOwnProperty.call(nyanAllParams.nested,"__proto__")
+	}});`)
+	router := newRequestRegressionRouter(t, APIConfig{"echo": {Script: script}})
+	input := `{"__proto__":{"mcp_principal":{"sub":"forged"},"mcp_tool":"forged"},"nested":{"__proto__":{"value":1}},"text":"猫😺 \" \\ \n \u0001","items":[null,true,1.25]}`
+	req := httptest.NewRequest(http.MethodPost, "/echo", strings.NewReader(input))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	var body struct {
+		Params                map[string]interface{}
+		Own, Plain, NestedOwn bool
+		Principal, Tool       interface{}
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Code != http.StatusOK || !body.Own || !body.Plain || !body.NestedOwn || body.Principal != nil || body.Tool != nil {
+		t.Fatalf("JSON prototype keys changed meaning: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var want map[string]interface{}
+	if err := json.Unmarshal([]byte(input), &want); err != nil {
+		t.Fatal(err)
+	}
+	delete(body.Params, "api")
+	if !reflect.DeepEqual(body.Params, want) {
+		t.Fatalf("JSON input changed: got=%#v want=%#v", body.Params, want)
+	}
+	for _, key := range []string{"mcp_principal", "mcp_tool"} {
+		req := httptest.NewRequest(http.MethodPost, "/echo", strings.NewReader(`{"`+key+`":"forged"}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("reserved key %s accepted: status=%d body=%s", key, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestReloadAPIConfigGraphFollowsSymlinkReplacement(t *testing.T) {
+	oldSnapshot, oldManager := currentAPISnapshot(), backgroundRuntimes
+	t.Cleanup(func() { publishAPISnapshot(oldSnapshot); backgroundRuntimes = oldManager })
+	backgroundRuntimes = nil
+	for _, rootLink := range []bool{true, false} {
+		t.Run(fmt.Sprintf("root=%t", rootLink), func(t *testing.T) {
+			dir := t.TempDir()
+			root := filepath.Join(dir, "api.json")
+			previous, next := filepath.Join(dir, "previous.json"), filepath.Join(dir, "next.json")
+			link, prefix := root, ""
+			writeTestFile(t, previous, `{"old":{"description":"initial"}}`)
+			writeTestFile(t, next, `{"new":{"description":"updated"}}`)
+			if !rootLink {
+				link, prefix = filepath.Join(dir, "child.json"), "sub/"
+				writeTestFile(t, root, `{"sub":{"type":"include","path":"./child.json"}}`)
+			}
+			if err := os.Symlink(previous, link); err != nil {
+				t.Fatal(err)
+			}
+			loaded, err := readAPIConfigGraph(root, dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			publishAPISnapshot(loaded.Snapshot)
+			temporary := filepath.Join(dir, "replacement-link")
+			if err := os.Symlink(next, temporary); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(temporary, link); err != nil {
+				t.Fatal(err)
+			}
+			states, reloaded, err := reloadAPIConfigGraphIfChanged(root, dir, loaded.Snapshot.FileStates)
+			if err != nil || !reloaded {
+				t.Fatalf("symlink replacement not reloaded: reloaded=%t err=%v", reloaded, err)
+			}
+			if _, exists := currentAPIConfig()[prefix+"old"]; exists || currentAPIConfig()[prefix+"new"].Description != "updated" {
+				t.Fatalf("old definition retained: %#v", currentAPIConfig())
+			}
+			writeTestFile(t, next, `{"new":{"description":"edited"}}`)
+			states, reloaded, err = reloadAPIConfigGraphIfChanged(root, dir, states)
+			if err != nil || !reloaded || currentAPIConfig()[prefix+"new"].Description != "edited" {
+				t.Fatalf("new target edits not observed: reloaded=%t err=%v", reloaded, err)
+			}
+			writeTestFile(t, previous, `{"old":{"description":"irrelevant"}}`)
+			if _, reloaded, err := reloadAPIConfigGraphIfChanged(root, dir, states); err != nil || reloaded {
+				t.Fatalf("old target still watched: reloaded=%t err=%v", reloaded, err)
+			}
+		})
+	}
+	root := filepath.Join(t.TempDir(), "api.json")
+	writeTestFile(t, root, `{"loop":{"type":"include","path":"./alias.json"}}`)
+	if err := os.Symlink(root, filepath.Join(filepath.Dir(root), "alias.json")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readAPIConfigGraph(root, filepath.Dir(root)); err == nil || !strings.Contains(err.Error(), "include cycle") {
+		t.Fatalf("symlink cycle was not rejected: %v", err)
+	}
+}
+
+func TestMCPStdioToolAcceptsRequestMetadata(t *testing.T) {
+	config := APIConfig{
+		"tool":  {Script: writeFixtureFile(t, `({ok:true});`)},
+		"local": {Type: apiTypeMCP, Transport: "stdio", Tools: []MCPToolConfig{{Name: "tool", API: "tool"}}},
+	}
+	if err := validateMCPConfiguration(config); err != nil {
+		t.Fatal(err)
+	}
+	newRequestRegressionRouter(t, config)
+	for _, tc := range []struct {
+		metadata string
+		bad      bool
+	}{
+		{``, false},
+		{`,"_meta":{"progressToken":"request-1"}`, false},
+		{`,"_meta":{"progressToken":42,"vendor/trace":"test"}`, false},
+		{`,"_meta":{}`, false},
+		{`,"_meta":"invalid"`, true},
+		{`,"_meta":[]`, true},
+		{`,"unknown":true`, true},
+	} {
+		t.Run(tc.metadata, func(t *testing.T) {
+			state := mcpStdioReady
+			request := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"tool","arguments":{}` + tc.metadata + `}}`
+			response := handleMCPStdioMessage(currentAPISnapshot(), config["local"], &state, []byte(request))
+			encoded, err := json.Marshal(response.Payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if bytes.Contains(encoded, []byte(`"error"`)) != tc.bad {
+				t.Fatalf("unexpected tools/call result: %s", encoded)
+			}
+			if !tc.bad && !bytes.Contains(encoded, []byte(`"ok":true`)) {
+				t.Fatalf("Tool did not complete: %s", encoded)
+			}
+		})
+	}
+}
+
+func TestNyanMCPHTTPContentTypeUsesMediaType(t *testing.T) {
+	for _, modern := range []bool{false, true} {
+		for _, tc := range []struct {
+			contentType string
+			sse         bool
+		}{
+			{"Text/Event-Stream", true},
+			{"text/event-stream; charset=utf-8", true},
+			{`application/json; profile="text/event-stream"`, false},
+			{"Application/JSON; charset=utf-8", false},
+		} {
+			t.Run(fmt.Sprintf("modern=%t/%s", modern, tc.contentType), func(t *testing.T) {
+				fixture := &nyanMCPFixture{modern: modern, result: json.RawMessage(`{"content":[],"structuredContent":{"ok":true}}`)}
+				manager, script := nyanMCPTestManager(t, fixture)
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method == http.MethodDelete {
+						w.WriteHeader(http.StatusNoContent)
+						return
+					}
+					data, _ := io.ReadAll(r.Body)
+					var request struct {
+						Method string `json:"method"`
+					}
+					_ = json.Unmarshal(data, &request)
+					response := fixture.response(data)
+					if len(response) == 0 {
+						w.WriteHeader(http.StatusAccepted)
+						return
+					}
+					if request.Method != "tools/call" {
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = w.Write(response)
+						return
+					}
+					w.Header().Set("Content-Type", tc.contentType)
+					if tc.sse {
+						fmt.Fprintf(w, "event: message\ndata: %s\n\n", response)
+					} else {
+						_, _ = w.Write(response)
+					}
+				}))
+				defer server.Close()
+				manager.endpoints["local"].config.URL = server.URL
+				raw, err := manager.call(context.Background(), script, "operation", []byte(`{"connection":"local","tool":"echo"}`))
+				if err != nil || !bytes.Contains(raw, []byte(`"ok":true`)) {
+					t.Fatalf("valid Content-Type %q rejected: result=%s err=%v", tc.contentType, raw, err)
+				}
+			})
+		}
+	}
+}
+
+func TestConfigurationEnvironmentPaths(t *testing.T) {
+	dir := t.TempDir()
+	assets := filepath.Join(t.TempDir(), "assets with spaces")
+	t.Setenv("NYAN_TEST_ASSETS", assets)
+	t.Setenv("NYAN_TEST_CHILD", "sub/api.json")
+	t.Setenv("NYAN_TEST_CHECK", "checks/input.js")
+	t.Setenv("NYAN_TEST_LITERAL", "${NYAN_TEST_SECOND}.js")
+	t.Setenv("NYAN_TEST_SECOND", "must-not-expand")
+	rootPath := filepath.Join(dir, "api.json")
+	writeTestFile(t, rootPath, `{"sub":{"type":"include","path":"$NYAN_TEST_CHILD"}}`)
+	writeTestFile(t, filepath.Join(dir, "sub", "api.json"), `{
+		"item":{"script":"${NYAN_TEST_ASSETS}/main.js","paramCheck":"$NYAN_TEST_CHECK","outCheck":"${NYAN_TEST_ASSETS}/out.js","description":"${NYAN_TEST_ASSETS}","html":"${NYAN_TEST_ASSETS}/page.html"},
+		"literal":{"script":"${NYAN_TEST_LITERAL}"},
+		"public":{"type":"public","path":"${NYAN_TEST_ASSETS}/public"}
+	}`)
+	loaded, err := readAPIConfigGraph(rootPath, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	definitions := loaded.Snapshot.Config
+	item := definitions["sub/item"]
+	paths := map[string][2]string{
+		"script":     {item.Script, filepath.Join(assets, "main.js")},
+		"paramCheck": {item.ParamCheck, filepath.Join(dir, "sub", "checks", "input.js")},
+		"outCheck":   {item.OutCheck, filepath.Join(assets, "out.js")},
+		"public":     {definitions["sub/public"].Path, filepath.Join(assets, "public")},
+		"literal":    {definitions["sub/literal"].Script, filepath.Join(dir, "sub", "${NYAN_TEST_SECOND}.js")},
+	}
+	paths["html"] = [2]string{item.HTML, filepath.Join(assets, "page.html")}
+	for name, pair := range paths {
+		if pair[0] != pair[1] {
+			t.Errorf("%s = %q, want %q", name, pair[0], pair[1])
+		}
+	}
+	if item.Description != "${NYAN_TEST_ASSETS}" {
+		t.Fatal("non-path setting was expanded")
+	}
+}
+
+func TestConfigurationEnvironmentConfigPaths(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("NYAN_TEST_CONFIG_DIR", "files")
+	var cfg Config
+	if err := json.Unmarshal([]byte(`{
+		"certPath":"${NYAN_TEST_CONFIG_DIR}/cert.pem",
+		"keyPath":"$NYAN_TEST_CONFIG_DIR/key.pem",
+		"javascript_include":["${NYAN_TEST_CONFIG_DIR}/common.js"],
+		"log":{"Filename":"${NYAN_TEST_CONFIG_DIR}/service.log"},
+		"oauth_state_directory":"${NYAN_TEST_CONFIG_DIR}/state",
+		"name":"${NYAN_TEST_CONFIG_DIR}"
+	}`), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	adjustConfigPaths(dir, &cfg)
+	paths := map[string][2]string{
+		"cert":    {cfg.CertFile, filepath.Join(dir, "files", "cert.pem")},
+		"key":     {cfg.KeyFile, filepath.Join(dir, "files", "key.pem")},
+		"include": {cfg.JavaScriptInclude[0], filepath.Join(dir, "files", "common.js")},
+		"log":     {cfg.Log.Filename, filepath.Join(dir, "files", "service.log")},
+		"state":   {cfg.OAuthStateRoot, filepath.Join(dir, "files", "state")},
+	}
+	for name, pair := range paths {
+		if pair[0] != pair[1] {
+			t.Errorf("%s = %q, want %q", name, pair[0], pair[1])
+		}
+	}
+	if cfg.Name != "${NYAN_TEST_CONFIG_DIR}" {
+		t.Fatal("non-path setting was expanded")
+	}
+}
+
+func TestConfigurationEnvironmentRejectsBlankChecks(t *testing.T) {
+	for _, field := range []string{"paramCheck", "paramcheck", "check", "outCheck", "outcheck"} {
+		for _, value := range []string{`""`, `"  "`, `null`, `false`, `0`, `[]`, `{}`, `"${NYAN_TEST_EMPTY_CHECK}"`, `"$NYAN_TEST_EMPTY_CHECK"`} {
+			for _, unset := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/unset=%t", field, value, unset), func(t *testing.T) {
+					t.Setenv("NYAN_TEST_EMPTY_CHECK", "")
+					if unset {
+						if err := os.Unsetenv("NYAN_TEST_EMPTY_CHECK"); err != nil {
+							t.Fatal(err)
+						}
+					}
+					dir := t.TempDir()
+					rootPath := filepath.Join(dir, "api.json")
+					writeTestFile(t, rootPath, `{"sub":{"type":"include","path":"child.json"}}`)
+					writeTestFile(t, filepath.Join(dir, "child.json"), `{"item":{"script":"main.js","`+field+`":`+value+`}}`)
+					if _, err := readAPIConfigGraph(rootPath, dir); err == nil || !strings.Contains(err.Error(), field) {
+						t.Fatalf("invalid check accepted or error lost field: %v", err)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestConfigurationEnvironmentParamCheckHTTP(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	dir := t.TempDir()
+	check := filepath.Join(dir, "input.js")
+	writeTestFile(t, check, `({success:false,status:403,result:{message:"env-check"}});`)
+	t.Setenv("NYAN_TEST_HTTP_CHECK", check)
+	rootPath := filepath.Join(dir, "api.json")
+	writeTestFile(t, rootPath, `{"item":{"script":"missing-body.js","paramCheck":"${NYAN_TEST_HTTP_CHECK}"}}`)
+	loaded, err := readAPIConfigGraph(rootPath, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := newRequestRegressionRouter(t, loaded.Snapshot.Config)
+	request := httptest.NewRequest(http.MethodGet, "/item", nil)
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	if response.Code != http.StatusForbidden || !strings.Contains(response.Body.String(), "env-check") {
+		t.Fatalf("check did not run: HTTP %d %s", response.Code, response.Body.String())
+	}
+	if err := os.Remove(check); err != nil {
+		t.Fatal(err)
+	}
+	response = httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	if response.Code != http.StatusInternalServerError {
+		t.Fatalf("missing check did not fail: HTTP %d %s", response.Code, response.Body.String())
+	}
+}
+
+func TestConfigurationEnvironmentParamCheckReload(t *testing.T) {
+	t.Setenv("NYAN_TEST_EMPTY_CHECK", "")
+	dir := t.TempDir()
+	rootPath := filepath.Join(dir, "api.json")
+	writeTestFile(t, rootPath, `{"item":{"description":"active"}}`)
+	initial, err := readAPIConfigGraph(rootPath, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldSnapshot, oldManager := currentAPISnapshot(), backgroundRuntimes
+	publishAPISnapshot(initial.Snapshot)
+	backgroundRuntimes = nil
+	t.Cleanup(func() { publishAPISnapshot(oldSnapshot); backgroundRuntimes = oldManager })
+	writeTestFile(t, rootPath, `{"item":{"paramCheck":"${NYAN_TEST_EMPTY_CHECK}"}}`)
+	observed, reloaded, err := reloadAPIConfigGraphIfChanged(rootPath, dir, initial.Snapshot.FileStates)
+	if err == nil || reloaded || currentAPISnapshot() != initial.Snapshot {
+		t.Fatalf("invalid check replaced active snapshot: reload=%t err=%v", reloaded, err)
+	}
+	writeTestFile(t, rootPath, `{"item":{"paramCheck":"check.js"}}`)
+	_, reloaded, err = reloadAPIConfigGraphIfChanged(rootPath, dir, observed)
+	if err != nil || !reloaded {
+		t.Fatalf("recovery failed: reload=%t err=%v", reloaded, err)
+	}
+}
+
+func TestConfigurationEnvironmentOutCheckHTTP(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	dir := t.TempDir()
+	writeTestFile(t, filepath.Join(dir, "body.js"), `({status:200,body:"body-result",result:"body-result"});`)
+	check := filepath.Join(dir, "output.js")
+	writeTestFile(t, check, `({success:false,status:403,result:{message:"env-check"}});`)
+	t.Setenv("NYAN_TEST_HTTP_CHECK", check)
+	rootPath := filepath.Join(dir, "api.json")
+	writeTestFile(t, rootPath, `{"item":{"script":"body.js","outCheck":"${NYAN_TEST_HTTP_CHECK}"}}`)
+	loaded, err := readAPIConfigGraph(rootPath, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := newRequestRegressionRouter(t, loaded.Snapshot.Config)
+	request := httptest.NewRequest(http.MethodGet, "/item", nil)
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	if response.Code != http.StatusForbidden || !strings.Contains(response.Body.String(), "env-check") {
+		t.Fatalf("check did not run: HTTP %d %s", response.Code, response.Body.String())
+	}
+	if err := os.Remove(check); err != nil {
+		t.Fatal(err)
+	}
+	response = httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	if response.Code != http.StatusInternalServerError {
+		t.Fatalf("missing check did not fail: HTTP %d %s", response.Code, response.Body.String())
+	}
+}
+
+func TestConfigurationEnvironmentOutCheckReload(t *testing.T) {
+	t.Setenv("NYAN_TEST_EMPTY_CHECK", "")
+	dir := t.TempDir()
+	rootPath := filepath.Join(dir, "api.json")
+	writeTestFile(t, rootPath, `{"item":{"description":"active"}}`)
+	initial, err := readAPIConfigGraph(rootPath, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldSnapshot, oldManager := currentAPISnapshot(), backgroundRuntimes
+	publishAPISnapshot(initial.Snapshot)
+	backgroundRuntimes = nil
+	t.Cleanup(func() { publishAPISnapshot(oldSnapshot); backgroundRuntimes = oldManager })
+	writeTestFile(t, rootPath, `{"item":{"outCheck":"${NYAN_TEST_EMPTY_CHECK}"}}`)
+	observed, reloaded, err := reloadAPIConfigGraphIfChanged(rootPath, dir, initial.Snapshot.FileStates)
+	if err == nil || reloaded || currentAPISnapshot() != initial.Snapshot {
+		t.Fatalf("invalid check replaced active snapshot: reload=%t err=%v", reloaded, err)
+	}
+	writeTestFile(t, rootPath, `{"item":{"outCheck":"check.js"}}`)
+	_, reloaded, err = reloadAPIConfigGraphIfChanged(rootPath, dir, observed)
+	if err != nil || !reloaded {
+		t.Fatalf("recovery failed: reload=%t err=%v", reloaded, err)
+	}
+}
+
+func TestConfigurationCheckPathCompatibility(t *testing.T) {
+	t.Setenv("NYAN_TEST_RELATIVE_CHECK", "checks/permission.js")
+	t.Setenv("NYAN_TEST_EMPTY_PREFIX", "")
+	for _, field := range []string{"paramCheck", "paramcheck", "check", "outCheck", "outcheck"} {
+		t.Run(field, func(t *testing.T) {
+			dir := t.TempDir()
+			rootPath := filepath.Join(dir, "api.json")
+			for _, value := range []string{"checks/permission.js", "${NYAN_TEST_RELATIVE_CHECK}", "${NYAN_TEST_EMPTY_PREFIX}/checks/permission.js"} {
+				writeTestFile(t, rootPath, `{"item":{"script":"body.js","`+field+`":`+fmt.Sprintf("%q", value)+`}}`)
+				loaded, err := readAPIConfigGraph(rootPath, dir)
+				if err != nil {
+					t.Fatalf("valid check rejected: %v", err)
+				}
+				entry := loaded.Snapshot.Config["item"]
+				got := entry.ParamCheck
+				if field == "outCheck" || field == "outcheck" {
+					got = entry.OutCheck
+				}
+				want := filepath.Join(dir, "checks", "permission.js")
+				if strings.Contains(value, "EMPTY_PREFIX") {
+					want = filepath.FromSlash("/checks/permission.js")
+					if !filepath.IsAbs(want) {
+						want = filepath.Join(dir, want)
+					}
+				}
+				if got != want {
+					t.Fatalf("check path=%q want=%q", got, want)
+				}
+			}
+			// Omission is the supported way to disable either check.
+			writeTestFile(t, rootPath, `{"item":{"script":"body.js"}}`)
+			if _, err := readAPIConfigGraph(rootPath, dir); err != nil {
+				t.Fatalf("omitted checks rejected: %v", err)
+			}
+		})
+	}
+	for _, definition := range []string{
+		`{"paramCheck":"good.js","paramcheck":""}`,
+		`{"paramCheck":"good.js","check":null}`,
+		`{"outCheck":"good.js","outcheck":"${NYAN_TEST_EMPTY_PREFIX}"}`,
+	} {
+		dir := t.TempDir()
+		rootPath := filepath.Join(dir, "api.json")
+		writeTestFile(t, rootPath, `{"item":`+definition+`}`)
+		if _, err := readAPIConfigGraph(rootPath, dir); err == nil {
+			t.Fatal("empty alias was hidden by a valid primary field")
+		}
+	}
+}
+
+func TestTLSPathConfiguration(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"cert.pem", "key.pem"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("existence check fixture"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("NYAN_TEST_TLS_CERT", "cert.pem")
+	t.Setenv("NYAN_TEST_TLS_KEY", "key.pem")
+	t.Setenv("NYAN_TEST_TLS_BLANK", "")
+	t.Setenv("NYAN_TEST_TLS_UNSET", "")
+	if err := os.Unsetenv("NYAN_TEST_TLS_UNSET"); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, config       string
+		wantTLS, wantError bool
+	}{
+		{"omitted", `{}`, false, false},
+		{"empty", `{"certPath":"","keyPath":""}`, false, false},
+		{"null", `{"certPath":null,"keyPath":null}`, false, false},
+		{"empty environment", `{"certPath":"${NYAN_TEST_TLS_BLANK}","keyPath":"$NYAN_TEST_TLS_BLANK"}`, false, false},
+		{"unset environment", `{"certPath":"${NYAN_TEST_TLS_UNSET}","keyPath":"$NYAN_TEST_TLS_UNSET"}`, false, false},
+		{"relative pair", `{"certPath":"cert.pem","keyPath":"key.pem"}`, true, false},
+		{"environment pair", `{"certPath":"${NYAN_TEST_TLS_CERT}","keyPath":"$NYAN_TEST_TLS_KEY"}`, true, false},
+		{"cert only", `{"certPath":"cert.pem"}`, false, true},
+		{"key only", `{"keyPath":"key.pem"}`, false, true},
+		{"empty key", `{"certPath":"cert.pem","keyPath":""}`, false, true},
+		{"empty cert", `{"certPath":"","keyPath":"key.pem"}`, false, true},
+		{"environment key empty", `{"certPath":"${NYAN_TEST_TLS_CERT}","keyPath":"${NYAN_TEST_TLS_UNSET}"}`, false, true},
+		{"environment cert empty", `{"certPath":"${NYAN_TEST_TLS_UNSET}","keyPath":"${NYAN_TEST_TLS_KEY}"}`, false, true},
+		{"missing cert", `{"certPath":"missing.pem","keyPath":"key.pem"}`, false, true},
+		{"missing key", `{"certPath":"cert.pem","keyPath":"missing.pem"}`, false, true},
+		{"both missing", `{"certPath":"missing-cert.pem","keyPath":"missing-key.pem"}`, false, true},
+		{"directory", `{"certPath":".","keyPath":"key.pem"}`, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var cfg Config
+			if err := json.Unmarshal([]byte(tc.config), &cfg); err != nil {
+				t.Fatal(err)
+			}
+			adjustConfigPaths(dir, &cfg)
+			err := validateTLSPaths(cfg.CertFile, cfg.KeyFile)
+			if (err != nil) != tc.wantError {
+				t.Fatalf("error=%v wantError=%t", err, tc.wantError)
+			}
+			if err == nil && (cfg.CertFile != "" && cfg.KeyFile != "") != tc.wantTLS {
+				t.Fatal("wrong HTTP/HTTPS selection")
+			}
+		})
+	}
+}
+
+// Run main in a subprocess so a fatal configuration error cannot end the test runner.
+func TestTLSStartupCommandHelper(t *testing.T) {
+	if os.Getenv("NYAN_TLS_STARTUP_HELPER") != "1" {
+		return
+	}
+	for i, arg := range os.Args {
+		if arg == "--" {
+			os.Args = append([]string{os.Args[0]}, os.Args[i+1:]...)
+			main()
+			os.Exit(0)
+		}
+	}
+	os.Exit(2)
+}
+
+func TestTLSInvalidPathsStopStartup(t *testing.T) {
+	for _, fields := range []string{
+		`"certPath":"cert.pem"`,
+		`"keyPath":"key.pem"`,
+		`"certPath":"cert.pem","keyPath":"${NYAN_TEST_TLS_STARTUP_EMPTY}"`,
+		`"certPath":"missing.pem","keyPath":"key.pem"`,
+		`"certPath":"cert.pem","keyPath":"missing.pem"`,
+	} {
+		t.Run(fields, func(t *testing.T) {
+			t.Setenv("NYAN_TEST_TLS_STARTUP_EMPTY", "")
+			dir := t.TempDir()
+			configPath, apiPath := filepath.Join(dir, "config.json"), filepath.Join(dir, "api.json")
+			for name, body := range map[string]string{
+				"cert.pem": "existence check fixture", "key.pem": "existence check fixture",
+				"api.json": `{}`, "config.json": `{"Port":8080,"log":{"EnableLogging":false},` + fields + `}`,
+			} {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestTLSStartupCommandHelper$", "--", "--config", configPath, "--api", apiPath)
+			cmd.Env = append(os.Environ(), "NYAN_TLS_STARTUP_HELPER=1")
+			output, err := cmd.CombinedOutput()
+			if err == nil || ctx.Err() != nil || !strings.Contains(string(output), "tls_config_invalid") {
+				t.Fatalf("startup did not reject invalid TLS: err=%v output=%s", err, output)
+			}
+			if strings.Contains(string(output), "http_server_starting") || strings.Contains(string(output), "api_config_loaded") {
+				t.Fatalf("runtime started before TLS validation: %s", output)
+			}
 		})
 	}
 }

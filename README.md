@@ -124,7 +124,24 @@ CLI オプションと環境変数には絶対パス、または NyanPUI を起�
 
 従来の `nyanGetFile` / `nyanSaveFile` / `nyanDeleteFile` は実行ファイルのあるディレクトリ、`nyanReadFileB64` はカレントディレクトリを相対パスの基準としていました。最上位の API 定義ファイルと異なる場所を基準にしていたスクリプトは、同じファイルを指すよう相対パスを調整するか、絶対パスを指定してください。
 
+### 設定内のパスに環境変数を使う
+
+次のファイル・ディレクトリのパスでは、`$変数名` または `${変数名}` を起動元の環境変数の値に置き換えます。
+
+| 設定ファイル | 対応項目 |
+| --- | --- |
+| `api.json` | `script`、`html`、`paramCheck`（互換名 `paramcheck`・`check` を含む）、`outCheck`（`outcheck` を含む）、public / include の `path` |
+| `config.json` | `certPath`、`keyPath`、`javascript_include` の各要素、`log.Filename`、`oauth_state_directory` |
+
+たとえば起動前に `export APP_DIRECTORY="/opt/myapp"` と設定し、API定義に `"paramCheck": "${APP_DIRECTORY}/checks/permission.js"` と書くと、`/opt/myapp/checks/permission.js` を使います。展開は設定の読み込み時に一度だけ行い、値に含まれる別の `$変数名` を再展開しません。展開後の相対パスは、その項目を書いたJSONファイルのディレクトリを基準にします。
+
+未設定の変数と空の変数は、どちらも空文字列に置き換わります。`paramCheck`・`outCheck`（互換名も同様）は、省略した場合だけチェックなしとして扱います。指定した値が `null`・空文字列・空白のみの場合や、環境変数の展開後に空になる場合は設定エラーです。チェックを使わない場合は項目を削除してください。従来、空文字列・`null`・空の環境変数でチェックを無効化していた設定は修正が必要です。正式名に有効なパスがあっても、併記した互換名に空値があれば拒否します。数値・真偽値・配列・オブジェクトもパスとしては受け付けません。起動時の設定エラーは起動を中止し、ホットリロード時のエラーは直前の正常な設定を維持します。`${APP_DIRECTORY}/checks/permission.js` の変数部分だけが空なら、結果は `/checks/permission.js` であり、パス全体は空になりません。チェック実行時に対象ファイルが存在しなければエラーになります。
+
+JSON全体を置き換える機能ではありません。説明文、パス以外の値、JavaScriptのファイル操作関数に渡す文字列は対象外です。WebSocketの `connectURL` は従来の `"env:変数名"` を使用します。`.env` は自動では読み込みません。起動済みプロセスに外部からの `export` の変更は反映されないため、環境変数の変更には再起動が必要です。
+
 ### config.json
+
+通常のHTTP/HTTPS起動では、`certPath`・`keyPath` は環境変数の展開後の値で判定します。両方を省略するか両方が空文字列ならHTTP、両方にファイルパスがあればHTTPSを使用します。片方だけにパスがある場合、または指定ファイルが存在しない・通常ファイルでない場合は起動エラーです。証明書・秘密鍵の内容が不正な場合もHTTPS起動時にエラーとなり、HTTPへ切り替えません。従来、片方だけ指定してHTTPで起動していた設定は、HTTPを使うなら両方を省略または空に、HTTPSを使うなら両方を正しく指定してください。
 
 以下はTLSとテンプレートライブラリを使う設定例です。証明書のパスは実在するファイルへ置き換えてください。HTTPでの最初の確認には、certPath/keyPathを空文字にした[最小起動例](#quickstart)を使います。
 
@@ -140,6 +157,10 @@ CLI オプションと環境変数には絶対パス、または NyanPUI を起�
     "javascript/lib/nyanPlate.js",
     "javascript/lib/nyanPlateToJson.js"
   ],
+  "javascript_include_cache": false,
+  "mcpClient": {
+    "connections": {}
+  },
   "APIHotReload": {
     "Enabled": true,
     "Interval": "1s"
@@ -156,6 +177,28 @@ CLI オプションと環境変数には絶対パス、または NyanPUI を起�
 }
 ```
 
+
+### 共通JavaScriptのキャッシュ
+
+`config.json` の `javascript_include_cache` で、`javascript_include` に指定した共通JavaScriptの読み込み方法を切り替えます。NyanQLと同じ設定名・動作です。
+
+```json
+{
+  "javascript_include": ["./javascript/lib/nyanPlate.js"],
+  "javascript_include_cache": true
+}
+```
+
+| 設定 | 動作 |
+| --- | --- |
+| `false` または省略 | 従来どおり、JavaScriptの実行ごとに共通JSを読み込みます。ファイルの変更は次の実行に反映され、読み込めない場合はその実行がエラーになります。 |
+| `true` | 起動時に指定順で全ファイルを読み込み、ソース文字列を保持します。ファイルの変更・削除は再起動まで反映されません。起動時に読み込めないファイルがあれば起動を中止します。 |
+
+キャッシュ対象は共通JSのソース文字列だけです。JavaScriptのコンパイル結果・VM・実行結果は共有せず、各実行で新しいVMを作り、共通JSを指定順に評価します。処理の実行順序や同期実行の方式は変わりません。
+
+API本体のJS、`paramCheck` / `outCheck` のJS、HTMLは引き続き実行ごとに読み込みます。この設定はHTTP・JSON-RPC・WebSocket・MCP・`nyanCallMe`・バックグラウンド処理など、共通のJavaScript実行経路に適用されます。相対パスは従来どおり `config.json` のあるディレクトリを基準に解決します。
+
+設定の変更や、有効時の共通JSの更新には再起動が必要です。`api.json` のホットリロードではキャッシュを更新しません。
 
 ### HTTP通信のタイムアウト（3製品共通）
 
@@ -190,7 +233,8 @@ CLI オプションと環境変数には絶対パス、または NyanPUI を起�
 ```json
 "receiveLimits": {
   "httpBodyBytes": "20MB",
-  "webSocketMessageBytes": "20MB"
+  "webSocketMessageBytes": "20MB",
+  "maxJSONDepth": 64
 }
 ```
 
@@ -204,6 +248,18 @@ CLI オプションと環境変数には絶対パス、または NyanPUI を起�
 MCPのHTTP endpointでは、本文の読み取り前にOrigin検証・レート制限・同時実行制限を適用します。OAuth endpointでもOrigin検証は本文の読み取り前に行います。MCPの `verifyAccess` による認証は、本文を解析して `tools/call` で呼び出すToolを特定した後に実行します。JavaScriptの `paramCheck` は受信サイズの検証と必要な本文解析の後に実行します。許可されたOriginへの413応答にもCORSヘッダーを付けます。上限超過時は残りの本文を待たずに応答し、HTTP/1接続は再利用しません。
 
 単位は `B`・`KB`・`MB`・`GB`（`KiB`・`MiB`・`GiB` も可）で、大文字・小文字は区別しません。既定値との整合のため1024倍で換算します（`1MB = 1,048,576` バイト、`1GB = 1,073,741,824` バイト）。前後および数値と単位の間の空白は許可し、単位なしの文字列はバイト数として扱います。負数・小数・不明な単位・空文字列・換算後にint64の範囲外となる値は設定エラーです。0は無制限にはなりません。変更の反映にはサービスの再起動が必要です。この設定はURL・HTTPヘッダー・HTTPクライアントの取得応答・出力本文・MCPのstdioメッセージには適用しません。MCP/OAuthのHTTP本文の従来の固定1 MiB上限はこの設定へ置き換わり、出力・state等の既存上限は維持します。
+
+### 受信JSONの深さの上限
+
+`receiveLimits.maxJSONDepth` は受信JSONのオブジェクト・配列の最大深さです。`receiveLimits` または項目自体の省略・`0`・`null` は64階層を意味します。正の整数を指定するとその値を使い、`256` を超える `512`・`1024` 等も指定できます。負数・小数・文字列・真偽値・int64の範囲外の値は設定エラーとして起動を停止します。無制限にする指定はありません。反映には再起動が必要です。指定値を大きくしても、JSONパーサー自体の制約や受信サイズの上限は維持されます。
+
+最も外側のオブジェクト・配列を1階層と数えます。`{"name":"neko"}` は1、`{"user":{"name":"neko"}}` は2、`{"users":[{"name":"neko"}]}` は3階層です。兄弟要素の数や、文字列内の `{`・`[` は深さを増やしません。JSON-RPC/MCPは `params`・`arguments` を含む受信メッセージ全体で数えます。
+
+通常HTTP API・public API等で解析するJSON本文、JSON-RPC、MCP HTTP、OAuth、WebSocket受信、およびMCP stdioに適用します。`ws_client` はJSONとして成立するテキストに適用し、非JSONテキストとバイナリは従来どおり扱います。通常フォームの文字列・添付ファイル、ローカルの `config.json`・`api.json`、HTTPクライアントの取得応答、出力JSONには適用しません。JavaScriptが文字列を独自にJSON解析する処理もこの設定の対象外です。
+
+上限と同じ深さは受理し、超える入力はオブジェクトへの変換前に拒否します。通常HTTP API・OAuthはHTTP 400、JSON-RPC/MCP HTTPはHTTP 200内のJSON-RPCエラー `-32600`（`id: null`）、MCP stdioは同じエラーを返して次のメッセージを待ちます。WebSocketはclose code 1008で切断します。`ws_client` の切断後は既存の再接続処理に従います。エラーには `JSON nesting depth exceeds limit 64` のように上限を示し、入力本文を含めません。対象入力を使うチェック・本体・Toolは実行しませんが、WebSocket接続時など受信前に完了したチェックはそのままです。
+
+設定を追加しなくても既定の64階層が適用されるため、従来65階層以上の入力を扱っている場合は値を引き上げてください。JSONの重複キー検査は維持し、検査位置のパス文字列はエラー発生時だけ長さを制限して生成します。
 
 ### api.json のホットリロード
 
@@ -237,6 +293,8 @@ MCPのHTTP endpointでは、本文の読み取り前にOrigin検証・レート�
 
 Nyan8・NyanQLと同じく、ログは1行1件のJSON形式で出力します。`time`、`level`、`msg`（処理名）と、処理に応じた項目を記録します。起動時の設定読み込みエラーも標準エラーへ出力し、標準出力はログには使いません。MCPのstdioモードでは標準出力をJSON-RPC応答専用に保ちます。ファイル出力時はアプリケーション・エラーのログが同じローテーション設定を使用し、再起動時にも既存ログを保持します。起動ログは `starting` イベントに `binary_version`、`go_version`、`config_version` を、MCP開始・終了ログは `api` にサーバーの定義名を記録します。
 
+ログ設定を読み込む前の起動失敗では、`debug` を指定できない場合も診断できるよう、`reason` と対象の `file`、取得できる場合はJSONのバイト位置 `offset`・型不一致の `field` / `expected_type` を記録します。設定値やコマンドライン引数の全文は記録しません。
+
 通常の `info` では、起動、設定変更、ジョブ完了、接続状態、警告、エラーを記録します。ジョブ結果は本文ではなく `result_bytes`（結果文字列のバイト数）を記録します。WebSocket接続先は資格情報・パス・クエリ・フラグメントを除いたschemeとhostだけを記録します。リクエスト・WebSocket・Pushの本文、API設定全体、JavaScript全文は自動出力しません。
 
 Nyan8・NyanQLと同じく、全リクエストのURL・ステータス・処理時間を記録するHTTPアクセスログは出力しません。panic時もリクエストのダンプは出力しません。TLSハンドシェイク失敗などHTTPサーバー内部のエラーは、Nyan8と同じ `http_server_error` イベントとしてJSONで記録し、詳細文字列は `debug` 時だけ出力します。
@@ -250,6 +308,12 @@ Nyan8・NyanQLと同じく、全リクエストのURL・ステータス・処理
 ## API 定義ファイル (api.json)
 
 各キーがエンドポイント名になります。
+
+API名と設定項目名は大文字・小文字を区別します。例えば `Item` と `item` は別のAPIで、`/Item` と `/item`、`?api=Item` と `?api=item`、JSON-RPCのmethodもそれぞれ対応するAPIを参照します。includeのマウント名・子API名も同じです。
+
+設定項目は記載どおりの表記を使ってください。`paramCheck` と `ParamCheck`、`script` と `Script` は別のキーで、後者をチェックやスクリプトの設定として認識しません。明示的な互換名 `paramcheck`・`check`・`outcheck` は引き続き使えます。`trigger` 内の `type`・`value`、`rateLimit` 内の `requests`・`window` も完全一致で読み込みます。通常APIの未知の項目は無視しますが、MCP・OAuth・includeでの未知の項目を拒否する規則は維持します。
+
+従来、GoのJSONデコードによって `ParamCheck`・`Script` などの表記も受理していました。この表記に依存する設定は、更新前に正式な表記へ修正してください。特に `ParamCheck`・`OutCheck` だけを指定した設定では、更新後にチェックが実行されなくなります。`Type` も `type` として認識しないため、例えば `"Type":"schedule"` と `script` を指定した定義は、種別省略の通常APIとしてHTTPから呼び出せるようになります。API名のURL照合は従来から大文字・小文字を区別しており、この変更で同一視することはありません。この規則は `api.json` とinclude先のAPI定義に適用します。
 
 ```json
 {
@@ -905,7 +969,7 @@ NyanPUIは、信頼できる管理者が用意したAPI定義とJavaScriptを実
 
 ファイル操作の相対パス基準は、最上位のAPI定義ファイルがあるディレクトリです。この基準はアクセス範囲を制限するものではなく、絶対パスや `../` も使用できます。実際に操作できる範囲は、OSのアクセス権や実行環境によって決まります。
 
-実行中のAPI定義の変更は、ホットリロードが有効な場合に自動反映されます。JavaScript本体と共通ライブラリは実行のたびに読み込むため、`APIHotReload.Enabled` を `false` にしても、JavaScriptの変更は次回の実行に反映されます。
+実行中のAPI定義の変更は、ホットリロードが有効な場合に自動反映されます。JavaScript本体は実行のたびに読み込むため、`APIHotReload.Enabled` を `false` にしても変更は次回の実行に反映されます。共通ライブラリも既定では毎回読み込みますが、`javascript_include_cache` が `true` の場合は再起動まで起動時の内容を使います。
 
 通常HTTPは全インターフェースで待ち受けます。localhostのURL例は公開範囲を制限する設定ではありません。OSのファイアウォール等で到達元を制限し、必要なAPIだけを定義してください。通常API・JSON-RPC・public・WebSocketに必要な認証・認可はparamCheck等で実装します。MCPのOAuthを設定しても、Tool参照先の通常APIへの直接呼出しが自動で保護されるわけではありません。組込の `/css`・`/images`・`/js` 等へ秘密情報を置かず、認証が必要なファイルはparamCheckを持つpublic定義等で扱います。CORSやOrigin制限は利用者認証の代わりにはなりません。
 
@@ -913,7 +977,7 @@ NyanPUIは、信頼できる管理者が用意したAPI定義とJavaScriptを実
 
 ## ビルド
 
-ビルドには [go.mod](go.mod) に記載されたGoバージョン（現時点では1.26.9）を使用し、リポジトリのルートで実行してください。macOSで外部リンカを使う場合はXcode Command Line Toolsも必要です。
+ビルドには [go.mod](go.mod) に記載されたGoバージョン（現時点では1.27.4）を使用し、リポジトリのルートで実行してください。macOSで外部リンカを使う場合はXcode Command Line Toolsも必要です。
 
 ### macOS
 
@@ -1323,3 +1387,212 @@ const data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGP4DwQACf
 
 ## 予約語
 エンドポイント名や変数名など、`nyan` で始まる名前は予約語になりますので使用しないでください。`nyan`, `nyan-rpc` は固定ルートで使われます。`api` は `nyanAllParams` で呼び出し先 API 名に使う予約パラメータです。
+
+
+<a id="nyancallmcp"></a>
+
+## 外部MCPクライアント: nyanCallMCP
+
+サーバー側Gojaから、管理者が登録した接続ID・ツールを同期呼出しします。機能は既定で無効です。`nyanCallMe` と既存のMCP **server** 機能は変更しません。
+
+```javascript
+const result = nyanCallMCP({
+  connection: "inventory-read",
+  tool: "lookup_stock",
+  arguments: { sku: "CAT-001" },
+  options: { timeoutMs: 3000 }
+});
+if (result.resultType === "input_required") {
+  throw new Error("追加入力が必要です。自動継続しません。");
+}
+if (result.isError === true) {
+  // ツール自身の失敗。外部処理の取消しを意味しません。
+  throw new Error("参照処理を完了できませんでした。");
+}
+if (!Object.prototype.hasOwnProperty.call(result, "structuredContent")) {
+  throw new Error("構造化結果がありません。");
+}
+// false / 0 / null / 空文字列も存在する値として扱います。
+const data = result.structuredContent;
+```
+
+### 契約
+
+- 引数は1つのオブジェクト。`connection` と `tool` は必須の文字列です。URL・コマンド・ヘッダー・資格情報をJSから指定できません。
+- `arguments` はJSON互換objectで、省略時は `{}`。トップレベルarray/null、関数、undefined、BigInt、NaN/Infinity、安全な整数範囲を超える数、循環参照、getter、toJSON、Proxy、疎配列、Symbol、Dateなどは拒否します。通常のJS Numberの小数精度は変わりません。
+- `options` は省略可。`timeoutMs` は正の整数のみ。未知キーを拒否します。指定が管理者上限を超える場合はエラーです。
+- 戻り値は `tools/call` の **result全体** をJSON解析したJSオブジェクトです。`content` の順序・image/audio/resource等・annotations・`_meta`・拡張フィールドを保持します。`content[].text` のJSON文字列を自動解析しません。resource URIを自動取得しません。
+- `structuredContent` の省略と明示的nullを区別します。2025-06-18接続はobjectのみ、2026-07-28接続は任意のJSON値を受け付けます。
+- `isError:true` は例外にせず結果として返します。`input_required` も未完了の結果として返し、自動回答・継続・再送はしません。
+- 通信/JSON-RPC/schema/許可/上限違反は `NyanMCPError` をthrowします。`code`、`executionState`、`connection`、`tool`、`correlationId`、必要に応じて `rpcCode` / `httpStatus` を持ちます。メッセージに外部エラー本文や資格情報を含めません。
+- `executionState:"not_sent"` はtools/call送信前の拒否、`"unknown"` は送信を試みた後です。timeoutや結果検証失敗でも外部処理は成功している可能性があります。**自動再試行は0回**です。
+
+主なcode: `INVALID_ARGUMENT`, `CONNECTION_NOT_ALLOWED`, `CALLER_NOT_ALLOWED`, `TOOL_NOT_ALLOWED`, `INPUT_SCHEMA`, `OUTPUT_SCHEMA`, `AUTH_REQUIRED`, `TRANSPORT`, `MCP_RPC`, `PROTOCOL_VERSION`, `UNSUPPORTED_RESULT`, `NUMBER_RANGE`, `RESULT_TOO_LARGE`, `TIMEOUT`, `CANCELLED`, `BUSY`, `QL_TRANSACTION`, `RENDER_WRITE_FORBIDDEN`。
+
+### 起動設定
+
+接続設定は、NyanPUI本体の **`config.json` の `mcpClient.connections`** に記述します。MCP専用の設定ファイルは使用しません。設定は起動時に一度だけ読み、`mcpClient`が未指定・null、または`connections`が空なら全接続を拒否します。`mcpClient`内の未知キー・不正値・存在しない許可スクリプト・不適切な秘密ファイルは起動エラーです。既存のapi.jsonのhot reloadと独立しており、MCP接続設定の変更は再起動が必要です。
+
+同梱の`config.json`では、次のように接続を空にしてあります。
+
+```json
+{
+  "mcpClient": {
+    "connections": {}
+  }
+}
+```
+
+以下のHTTP・stdioの設定例から、使用する接続方式の `mcpClient` 項目を既存の `config.json` へ統合してください。パス・ツール名・接続先は環境に合わせて編集してください。
+
+以前の`NYAN_MCP_CONFIG`環境変数は使用しません。既存の専用設定を移行する場合は、その`connections`を`config.json`の`mcpClient.connections`へ移してください。
+
+| フィールド | 意味 |
+|---|---|
+| connections | `mcpClient`直下に置く、接続IDをキーとするobject（最大64接続） |
+| transport | `streamable_http` または `stdio` |
+| allowedScripts | 呼出し元本体JSの絶対パス。symlink解決後のパスを照合。API名や引数のuserIdで権限を選ばない |
+| tools | 正確なtool名 → `{ "readOnly": true/false }`。実行権限と参照/更新の管理者宣言 |
+| protocolVersions | `2025-06-18` / `2026-07-28` の明示許可リスト |
+| credentialMode | 初期版は `service` のみ。利用者別資格情報を黙ってサービス主体へ代替しない |
+| timeoutMs / maxTimeoutMs | 既定30,000 / 上限120,000ミリ秒。親contextの期限を優先 |
+| maxInputBytes / maxResultBytes | 接続ごとに整数バイト数で指定。既定1 MiB / 8 MiB。指定範囲はそれぞれ1〜1,048,576 / 256〜8,388,608。省略・0は既定値 |
+| maxConcurrent | 接続単位で既定4、最大32。同一プロセス全体でも32。待機キューなし、超過はBUSY |
+| allowQLRead | QLから参照を許可する明示フラグ。既定false |
+
+`allowedScripts` はサービス主体の**スクリプト単位の権限**です。エンドユーザーの認可は既存のAPI認証・paramCheck等で実施してください。同じスクリプトが複数APIから利用される場合、その全経路が許可対象になります。includeは本体スクリプトの権限で実行されます。利用者別の資格情報選択・自動OAuthは未対応です。
+
+例えば接続IDが`inventory-read`の場合、結果サイズの上限は`config.json`の`mcpClient.connections.inventory-read.maxResultBytes`で指定します。`1048576`なら1 MiBです。
+
+#### Streamable HTTP
+
+`config.json` に統合する設定例です。
+
+```json
+{
+  "mcpClient": {
+    "connections": {
+      "inventory-read": {
+        "credentialMode": "service",
+        "allowedScripts": [
+          "/opt/nyan/NyanPUI/javascript/mcp_lookup.js"
+        ],
+        "tools": {
+          "lookup_stock": {
+            "readOnly": true
+          }
+        },
+        "protocolVersions": [
+          "2025-06-18",
+          "2026-07-28"
+        ],
+        "timeoutMs": 3000,
+        "maxTimeoutMs": 3000,
+        "maxInputBytes": 1048576,
+        "maxResultBytes": 8388608,
+        "maxConcurrent": 4,
+        "allowQLRead": false,
+        "transport": "streamable_http",
+        "url": "https://mcp.example.invalid/mcp",
+        "bearerTokenFile": "/opt/nyan/secrets/mcp-token"
+      }
+    }
+  }
+}
+```
+
+- `url`: 固定のscheme/host/port/path。HTTPSが既定。userinfo/query/fragmentは拒否します。
+- `allowHTTP:true`: 管理者がHTTPを明示許可する場合のみ。ローカル試験例以外ではHTTPSを使用してください。
+- `allowedCIDRs`: 省略時は公開宛先のみ。設定すると**そのCIDRに含まれるIPだけ**に接続します。loopback/privateネットワークには明示許可が必要です。metadata/link-local/unspecified/multicastはCIDRで許可しても拒否します。
+- DNSの全解決結果を検証し、そのIPへ直接接続するため検証後に再解決しません。TLS検証は有効。redirect・環境proxyは使いません。ブラウザーから受けたAuthorization/Cookieを転送しません。
+- `bearerTokenFile`: 任意。絶対パスの通常ファイル。Unixではowner以外の権限がないもの（例0600）を要求します。WindowsではGoの権限ビットからACLを判定できないため、管理者がACLでアクセスを制限してください（アプリはACLを検証しません）。`environmentFiles` にも同じ規則を適用します。最大8 KiB、1行の既存トークンを参照します。呼出しごとに再読込するので次回呼出しから更新が有効です。設定例に実トークンを書かないでください。
+- JSONとSSEの応答に対応。初期版はSSEの応答ストリーム完了までバッファし、進捗UIは提供しません。展開後の応答全体に上限を適用します。永続GET/SSE、再接続、旧HTTP+SSE transportは使いません。
+
+#### stdio
+
+`config.json` に統合する設定例です。
+
+```json
+{
+  "mcpClient": {
+    "connections": {
+      "inventory-read": {
+        "credentialMode": "service",
+        "allowedScripts": [
+          "/opt/nyan/NyanPUI/javascript/mcp_lookup.js"
+        ],
+        "tools": {
+          "lookup_stock": {
+            "readOnly": true
+          }
+        },
+        "protocolVersions": [
+          "2025-06-18",
+          "2026-07-28"
+        ],
+        "timeoutMs": 3000,
+        "maxTimeoutMs": 3000,
+        "maxInputBytes": 1048576,
+        "maxResultBytes": 8388608,
+        "maxConcurrent": 4,
+        "allowQLRead": false,
+        "transport": "stdio",
+        "executable": "/opt/nyan/bin/inventory-mcp",
+        "args": [],
+        "directory": "/opt/nyan/mcp-work",
+        "environmentFiles": {
+          "INVENTORY_TOKEN": "/opt/nyan/secrets/inventory-token"
+        }
+      }
+    }
+  }
+}
+```
+
+- `executable`: 管理者管理の実行可能ファイルの絶対パス。Unixでは通常ファイル・実行権限あり・group/other書込不可を要求します。Windowsでは通常ファイルの `.exe` に限定し、管理者がACLで書き込みを制限してください（アプリはACLを検証しません）。symlinkは起動時に固定します。
+- `args`: 固定引数のみ（最大64）。`directory`: 固定した絶対作業ディレクトリ。
+- shell・パッケージrunner・主要な汎用インタープリターを実行対象に指定できません。シェル文字列を組み立てません。
+- 親プロセスの環境変数を引き継ぎません。`environmentFiles` は環境変数名→秘密ファイルの絶対パス。必要な値だけを設定し、PATH/HOME/LD_*/DYLD_*などを拒否します。
+- 呼出しごとに専用プロセスを起動し、完了/取消時に終了してWaitします。Unixでは専用プロセスグループも終了させます。stdoutはMCP専用、stderrは保存せず破棄します。stdio入力にはフレーム上限と1セッション最大4×maxResultBytesの受信量上限があります。
+- この機能はOSサンドボックスではありません。信頼するMCP実行ファイルを低権限アカウントで動かし、必要なCPU/メモリ/ファイル/ネットワーク制限はOSやコンテナーで設定してください。任意の子プログラムを安全化する保証はありません。
+
+### 検証・互換性
+
+公式 [Go SDK v1.7.0](https://github.com/modelcontextprotocol/go-sdk/tree/v1.7.0) を固定依存に追加しています（SDKの最小Goは1.25、製品はGo 1.27.4）。SDKの対応版全てをこの製品で許可するわけではありません。
+
+2026-07-28は `server/discover` と要求メタデータ、2025-06-18はSDKによる旧版 `initialize` → `notifications/initialized` を使います。交渉版が接続設定の許可版でなければ `PROTOCOL_VERSION` でtools/call前に停止します。SDKが先に選んだ未許可版から、独自の再交渉・暗黙ダウングレードはしません。
+
+呼出しごとにtools/listをページングし、管理者許可と入力schemaを両方確認します。成功結果にoutputSchemaがあればstructuredContentの存在と型を検証します。isErrorには成功schemaを適用しません。schemaの外部URL/file参照は取得しません。JSON Schemaは既存のsanthosh-tekuri/jsonschema v6.0.3を使用します。
+
+接続・認証・schemaの共有キャッシュはありません。Goja VMを別goroutineから操作しません。JSONの深さ64・ノード数100,000を制限し、数値範囲の逸脱は丸めず拒否します。入力はUTF-8 JSON化後、結果は展開済みwire応答で上限を確認します。
+
+監査ログは製品・設定済み接続/ツール・呼出し元・版・分類・経過時間、例外ログは相関IDを記録します。引数/結果全文・資格情報・サーバーエラー本文・stderrは記録しません。アプリ側が結果をconsole.logする場合は別扱いです。ログ保持期間は既存ログ設定・運用方針に従います。
+
+### 期限と未対応事項
+
+親HTTP要求の取消・schedule削除・アプリのSIGINT/SIGTERMをMCP I/Oに伝えます。アプリ終了時は最大2秒だけMCPの解放を待ち、元のシグナル終了へ戻ります。取消は外部処理のrollbackを意味しません。JS全体の任意処理やschemaコンパイルを強制中断する機能ではありません。
+
+HTTPセッション終了のDELETEとその応答本文の読み取りにも、呼出し全体の期限・取消を適用します。終了処理中に期限切れ・取消になった場合も、既に取得・検証済みのツール結果は保持します。ツール呼出し中のtimeoutは `TIMEOUT` / `executionState:"unknown"` のまま返し、再送しません。
+
+未対応: 利用者別資格情報、OAuth同意/更新UI、sampling、elicitation自動回答、input_requiredの継続UI、進捗UI、共有session/cache、キュー・outbox・永続worker・結果照会・冪等性キー管理・自動補償、OS資源制限の自動設定。WebSocketバックグラウンド処理の切断/設定変更は専用の親MCP取消に未接続で、呼出しの期限とアプリ停止で終了します。既存のHTTP/ファイル/host実行関数を含め、信頼できないJSを隔離する仕組みではありません。
+
+外部実行とDB commitは一体ではなく、障害後の結果不明・重複は接続先の契約と業務設計で扱います。scheduleの存在やこのクライアントをもってexactly-onceを保証しません。
+
+### 開発・試験
+
+`main.go` の `BEGIN shared nyanCallMCP` ブロックと `main_test.go` の共通適合テストは、関連製品との契約確認に使用します。設定読み込みは本製品の`config.json`へ統合しています。独立リポジトリと本体実装をmain.goへ集約する方針に従い、初期版は共有モジュールへの物理分割を行っていません。
+
+```sh
+go test -run '^(TestNyanMCP|TestMCPClientConfig)' -count=1 ./...
+go test -race -run '^(TestNyanMCP|TestMCPClientConfig)' -count=1 ./...
+go test ./...
+go build -o /tmp/nyan-mcp-check main.go
+```
+
+試験はhttptestのランダムloopbackポートとテストバイナリのstdio子プロセスを利用し、実MCPサービスや資格情報を必要としません。テストバイナリを既存の実行ファイルへ上書きしないでください。
+
+### NyanPUIでの利用
+
+HTMLファイルを伴う描画はreadOnly:trueのツールだけを許可し、更新系はRENDER_WRITE_FORBIDDENになります。この制限はnyanCallMe経由の内部APIにも引き継ぎます。HTMLを指定しないAPIであっても、画面の再描画用処理に更新系MCPを置かないでください。更新は認証・認可済みの明示操作専用APIに分離し、二重送信対策を業務側で用意してください。
+
+JS全体のDBトランザクションはありません。schedule削除時のMCP取消を実装していますが、外部副作用のrollbackやexactly-onceは保証しません。
